@@ -805,6 +805,10 @@ ROUTE_ROLES = {
     ("PATCH", "/admin/catalog/services/{service_id}"): ADMIN_OPS,
     ("POST", "/admin/catalog/services/{service_id}/deactivate"): ADMIN_OPS,
     ("POST", "/admin/catalog/services/{service_id}/activate"): ADMIN_OPS,
+    # admin_service_requests.py (SVC-440): the review queue, read-only, every role reads
+    ("GET", "/admin/service-requests"): ALL,
+    ("GET", "/admin/service-requests/count"): ALL,
+    ("GET", "/admin/service-requests/{request_id}"): ALL,
     # admin_disputes.py (SVC-431): support writes too, its refunds capped
     ("GET", "/admin/disputes"): ALL,
     ("GET", "/admin/disputes/bookings/{booking_id}"): ALL,
@@ -852,6 +856,7 @@ def _concrete(path: str) -> str:
         "sp_user_id",
         "service_id",
         "category_id",
+        "request_id",
     ):
         out = out.replace("{" + name + "}", str(uuid.uuid4()))
     out = out.replace("{code}", f"NOPE{uuid.uuid4().hex[:8]}")
