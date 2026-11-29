@@ -1,6 +1,7 @@
-"""SVC-440: the admin service request review queue (/admin/service-requests).
+"""SVC-440: the admin service request review queue (/admin/service-requests),
+and SVC-442's two rejects and the picker's catalog search.
 
-Read-only. Money goes out as JSON numbers, never Decimal strings. ``status`` is
+Money goes out as JSON numbers, never Decimal strings. ``status`` is
 the stored value (``PENDING``, ``APPROVED``, ``REJECTED_WITH_REASON``,
 ``REJECTED_WITH_RECOMMENDATION``); the ``?status=`` filter takes lowercase
 groups instead, where ``rejected`` means both rejected kinds.
@@ -8,9 +9,9 @@ groups instead, where ``rejected`` means both rejected kinds.
 
 import uuid
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, StringConstraints
 
 from app.models.price_unit import PriceUnit
 from app.models.service_request import ServiceRequestStatus
@@ -81,3 +82,27 @@ class AdminServiceRequestDetail(BaseModel):
     # Only filled for a PENDING request; a resolved one gets [] for both.
     similar_services: list[AdminSimilarService]
     similar_pending: list[AdminSimilarPendingRequest]
+
+
+# Trimmed before the length check, so whitespace-only is a 422 (the other admin
+# reason fields accept "   "; this one is shown to the SP, SVC-439). 500 is the
+# limit on every admin reason field.
+RejectionReason = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)
+]
+
+
+class ServiceRequestRejectBody(BaseModel):
+    reason: RejectionReason
+
+
+class ServiceRequestRecommendBody(BaseModel):
+    recommended_service_id: uuid.UUID
+
+
+class AdminServiceSearchHit(BaseModel):
+    service_id: uuid.UUID
+    service_name: str
+    category_name: str
+    base_price: float
+    price_unit: PriceUnit

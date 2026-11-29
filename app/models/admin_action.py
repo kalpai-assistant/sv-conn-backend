@@ -45,6 +45,8 @@ ADMIN_ACTIONS = (
     "booking.contacted",
     "booking.retry_dispatch",
     "booking.reassign_pro",
+    "service_request.reject",
+    "service_request.reject_recommend",
 )
 ADMIN_ACTION_TARGET_TYPES = (
     "user",
@@ -57,6 +59,7 @@ ADMIN_ACTION_TARGET_TYPES = (
     "pricing_config",
     "coupon",
     "dispute",
+    "service_request",
 )
 
 USER_AGENT_MAX_LENGTH = 512
