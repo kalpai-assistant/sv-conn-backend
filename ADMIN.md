@@ -1,4 +1,4 @@
-# Admin Access Runbook (SVC-75, SVC-422, SVC-423, SVC-424, SVC-429)
+# Admin Access Runbook (SVC-75, SVC-422, SVC-423, SVC-424, SVC-429, SVC-440)
 
 `/admin/*` sits behind **two** layers of defence:
 
@@ -80,7 +80,7 @@ this table and fails if a new `/admin` route isn't in it.
 
 | Roles | Routes |
 |---|---|
-| admin, ops, support | `GET /admin/providers/kyc/pending`, `/providers/kyc/pending/count`, `/providers/{id}/kyc`, `/pros/{id}/kyc`, `/bookings`, `/bookings/{id}`, `/bookings/{id}/timeline`, `/providers`, `/providers/{id}`, `/providers/{id}/team`, `/providers/{id}/invites`, `/pros`, `/pros/{id}`, `/actions`, `/providers/pending-settlements`, `/providers/{id}/payouts`, `/providers/{id}/payout-bookings`, `/payouts/providers`, `/payouts/export.csv`, `/pricing/categories`, `/pricing/config`, `/coupons`, `/coupons/{code}`, `/catalog`, `/catalog/categories/{id}`, `/catalog/services/{id}`, `/disputes`, `/disputes/bookings/{id}`; `POST /admin/disputes`, `/disputes/{id}/review`, `/disputes/{id}/resolve` (SVC-431; support's refunds are capped); the support console (SVC-433): `GET /admin/support/lookup`, `/support/customers/{id}`, `/bookings/{id}/notes`, `/bookings/{id}/eligible-pros`; `POST /admin/bookings/{id}/notes`, `/bookings/{id}/contacted`, `/bookings/{id}/retry-dispatch`, `/bookings/{id}/reassign-pro` |
+| admin, ops, support | `GET /admin/providers/kyc/pending`, `/providers/kyc/pending/count`, `/providers/{id}/kyc`, `/pros/{id}/kyc`, `/bookings`, `/bookings/{id}`, `/bookings/{id}/timeline`, `/providers`, `/providers/{id}`, `/providers/{id}/team`, `/providers/{id}/invites`, `/pros`, `/pros/{id}`, `/actions`, `/providers/pending-settlements`, `/providers/{id}/payouts`, `/providers/{id}/payout-bookings`, `/payouts/providers`, `/payouts/export.csv`, `/pricing/categories`, `/pricing/config`, `/coupons`, `/coupons/{code}`, `/catalog`, `/catalog/categories/{id}`, `/catalog/services/{id}`, `/disputes`, `/disputes/bookings/{id}`, `/service-requests`, `/service-requests/count`, `/service-requests/{id}` (SVC-440, read-only); `POST /admin/disputes`, `/disputes/{id}/review`, `/disputes/{id}/resolve` (SVC-431; support's refunds are capped); the support console (SVC-433): `GET /admin/support/lookup`, `/support/customers/{id}`, `/bookings/{id}/notes`, `/bookings/{id}/eligible-pros`; `POST /admin/bookings/{id}/notes`, `/bookings/{id}/contacted`, `/bookings/{id}/retry-dispatch`, `/bookings/{id}/reassign-pro` |
 | admin, ops | `POST /admin/providers/{id}/kyc/verify` + `reject`, `POST /admin/pros/{id}/kyc/verify` + `reject`, `POST /admin/bookings/{id}/cancel`, `POST /admin/providers/{id}/payout` + `requeue-failed`, `POST /admin/pros/{id}/force-remove` + `reassign` (team edits, SVC-427), `POST /services`, `PATCH` + `DELETE /services/{id}`, `PATCH /admin/pricing/categories/{id}` + `/pricing/config/{key}` (SVC-428), `POST /admin/coupons`, `PATCH /admin/coupons/{code}`, `POST /admin/coupons/{code}/deactivate` + `activate` (SVC-429), `POST /admin/catalog/categories` + `/catalog/services`, `PATCH /admin/catalog/categories/{id}` + `/catalog/services/{id}`, `POST .../deactivate` + `activate` on both (SVC-430), `GET /admin/analytics/overview` + `/analytics/supply` (read-only dashboards, SVC-432) |
 | admin, support | `GET /admin/users` |
 | admin | `GET /admin/audit`, `/audit/filters`, `PATCH /admin/users/{id}/deactivate`, `POST /admin/providers/{id}/payout/requeue-reversed` (a reversal is a compliance signal, SVC-426), `POST /admin/app-versions/{platform}/release` (also the CI token) |
@@ -231,6 +231,71 @@ columns are edited at `/admin/pricing`, not here.
 - **Refusals:** 422 `CATALOG_INVALID` with `details.field`. On PATCH a field's own rule
   runs only when it's sent, so an old row holding a value the rules now refuse can still
   be edited.
+
+## Service requests (SVC-440)
+
+The review queue for SPs' proposed catalog services (`service_requests`, SVC-436).
+Read-only so far: every role reads, and nothing here writes or audits. Approve
+(SVC-441) and the two rejects (SVC-442) are separate routes, admin + ops only, and
+support never gets them, so the console shows support a read-only line.
+
+`GET /admin/service-requests` lists requests and `GET /admin/service-requests/count`
+returns `{"count": n}`, how many rows the list has across all pages. Both read
+through one query (`app/services/admin_service_request_service.py`), so they can't
+disagree. Both leave out a request whose SP account is deleted (`users.deleted_at`
+set), the same as the KYC queue; the detail route still returns it by id.
+
+| Param | Values | Default |
+|---|---|---|
+| `status` (both) | `pending`, `approved`, `rejected` (= `REJECTED_WITH_REASON` + `REJECTED_WITH_RECOMMENDATION`), `all` | `pending` |
+| `sort` (list) | `newest`; `sp` (SP display name, case-insensitive, then newest); `category` (category name, case-insensitive, then newest) | `newest` |
+| `page`, `per_page` (list) | `page ≥ 1`, `1 ≤ per_page ≤ 200` | `1`, `50` |
+
+Anything else is a 422. The row id breaks ties in every sort. A list row:
+
+```json
+{"id": "…", "status": "PENDING", "proposed_name": "Window cleaning",
+ "category_id": "…", "category_name": "Cleaning", "sp_user_id": "…",
+ "sp_display_name": "Rakesh Services", "created_at": "2026-11-26T09:30:00Z"}
+```
+
+`status` is the stored value: `PENDING`, `APPROVED`, `REJECTED_WITH_REASON` or
+`REJECTED_WITH_RECOMMENDATION`. An SP's display name is the business name, else the
+user's name, else their phone (a blank string counts as missing). There's no city:
+nothing on an SP stores one.
+
+`GET /admin/service-requests/{id}` is one request, or a 404
+`SERVICE_REQUEST_NOT_FOUND`:
+
+```json
+{"id": "…", "status": "PENDING", "proposed_name": "Window cleaning",
+ "proposed_description": "Clean indoor and outdoor windows…",
+ "proposed_price": 299.0, "proposed_price_unit": "PER_VISIT",
+ "category_id": "…", "category_name": "Cleaning", "created_at": "…",
+ "sp": {"user_id": "…", "display_name": "Rakesh Services",
+        "business_name": "Rakesh Services", "name": "Rakesh", "phone": "+9198…"},
+ "rejection_reason": null, "recommended_service_id": null,
+ "recommended_service_name": null, "created_service_id": null,
+ "created_service_name": null, "resolved_at": null,
+ "similar_services": [{"service_id": "…", "service_name": "Window & glass cleaning",
+   "category_name": "Cleaning", "score": 0.78, "base_price": 499.0, "price_unit": "PER_VISIT"}],
+ "similar_pending": [{"request_id": "…", "proposed_name": "Window washing",
+   "category_name": "Cleaning", "score": 0.81, "sp_display_name": "Spark Services"}]}
+```
+
+- Money is a JSON number in rupees. `base_price` is the service's `base_price` today;
+  SVC-406's marketplace pricing will change what a similar service's price means.
+- The two similar lists are filled only for a `PENDING` request; a resolved one returns
+  `[]` for both and shows its resolution instead (an approved request would otherwise
+  match its own new service). They come from SVC-437's detector
+  (`get_similarity_detector`), run on the request's name, description and category
+  tree, excluding the requesting SP's own requests. Each list holds at most 5, highest
+  score first. Scores are 0–1, sent unrounded; the console shows 2 decimals and a ⚠ on
+  a similar pending request above 0.75.
+- A similar pending request from a deleted SP account is left out, so that list can
+  hold fewer than 5. The other SP's name is shown here (admins may see it); the SP-side
+  `/catalog/similarity` never returns it.
+- `resolved_by` isn't returned.
 
 ## Disputes and refunds (SVC-431)
 
