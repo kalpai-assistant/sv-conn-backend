@@ -310,8 +310,9 @@ nothing on an SP stores one.
    "category_name": "Cleaning", "score": 0.81, "sp_display_name": "Spark Services"}]}
 ```
 
-- Money is a JSON number in rupees. `base_price` is the service's `base_price` today;
-  SVC-406's marketplace pricing will change what a similar service's price means.
+- Money is a JSON number in rupees. `base_price` is the service's `base_price`: since
+  SVC-481 that's the platform price of its cheapest active variant, not what any SP
+  charges (SPs set their own per-variant prices, SVC-406).
 - The two similar lists are filled only for a `PENDING` request; a resolved one returns
   `[]` for both and shows its resolution instead (an approved request would otherwise
   match its own new service). They come from SVC-437's detector
