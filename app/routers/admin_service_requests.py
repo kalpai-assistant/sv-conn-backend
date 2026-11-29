@@ -1,22 +1,32 @@
 """SVC-440: the admin service request review queue. Roles and contract in ADMIN.md.
 
-Read-only, and every role reads: support sees the queue but can't act on it,
-and the actions (SVC-441 approve, SVC-442 reject) aren't routes yet.
+Every role reads the queue. The SVC-442 rejects and the picker's catalog search
+are admin + ops only, on top of the router's three roles, so support gets 403.
+Approve (SVC-441) isn't a route yet.
 """
 
 import uuid
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.dependencies import get_db, require_roles
+from app.models.user import User
 from app.routers.catalog import get_similarity_detector
 from app.schemas.admin_service_request import (
     AdminServiceRequestCount,
     AdminServiceRequestDetail,
     AdminServiceRequestRow,
+    AdminServiceSearchHit,
     ServiceRequestFilter,
+    ServiceRequestRecommendBody,
+    ServiceRequestRejectBody,
     ServiceRequestSort,
+)
+from app.services.admin_audit import audit_actor
+from app.services.admin_service_request_actions import (
+    SERVICE_SEARCH_MAX_CHARS,
+    AdminServiceRequestActions,
 )
 from app.services.admin_service_request_service import AdminServiceRequestService
 from app.services.catalog_similarity import CatalogSimilarityDetector
@@ -52,6 +62,20 @@ async def count_service_requests(
     return AdminServiceRequestCount(count=await AdminServiceRequestService(db).count(status))
 
 
+# Also before /{request_id}.
+@router.get("/service-search", response_model=list[AdminServiceSearchHit])
+async def search_catalog_services(
+    # Capped: word_similarity() scores every active service against q.
+    q: str = Query("", max_length=SERVICE_SEARCH_MAX_CHARS),
+    limit: int = Query(20, ge=1, le=50),
+    _: User = Depends(require_roles("admin", "ops")),
+    db: AsyncSession = Depends(get_db),
+):
+    """Active catalog services for the recommend picker, by word similarity to
+    the name, any category. Under 2 characters (trimmed) returns []."""
+    return await AdminServiceRequestActions(db).search_services(q, limit)
+
+
 @router.get("/{request_id}", response_model=AdminServiceRequestDetail)
 async def get_service_request(
     request_id: uuid.UUID,
@@ -60,4 +84,42 @@ async def get_service_request(
 ):
     """One request with its SP, resolution, and (PENDING only) similar catalog
     services and other SPs' pending requests. 404 ``SERVICE_REQUEST_NOT_FOUND``."""
+    return await AdminServiceRequestService(db).detail(request_id, detector)
+
+
+@router.post("/{request_id}/reject", response_model=AdminServiceRequestDetail)
+async def reject_service_request(
+    request_id: uuid.UUID,
+    body: ServiceRequestRejectBody,
+    request: Request,
+    admin: User = Depends(require_roles("admin", "ops")),
+    db: AsyncSession = Depends(get_db),
+    detector: CatalogSimilarityDetector = Depends(get_similarity_detector),
+):
+    """Reject a PENDING request with a reason the SP will see. Returns the
+    updated detail. 404 ``SERVICE_REQUEST_NOT_FOUND``, 409
+    ``SERVICE_REQUEST_NOT_PENDING``."""
+    await AdminServiceRequestActions(db).reject(
+        audit_actor(request, admin), request_id, body.reason
+    )
+    await db.commit()
+    return await AdminServiceRequestService(db).detail(request_id, detector)
+
+
+@router.post("/{request_id}/reject-with-recommendation", response_model=AdminServiceRequestDetail)
+async def reject_service_request_with_recommendation(
+    request_id: uuid.UUID,
+    body: ServiceRequestRecommendBody,
+    request: Request,
+    admin: User = Depends(require_roles("admin", "ops")),
+    db: AsyncSession = Depends(get_db),
+    detector: CatalogSimilarityDetector = Depends(get_similarity_detector),
+):
+    """Reject a PENDING request by pointing the SP at an existing active service.
+    Returns the updated detail. 404, 409 as for reject; 422
+    ``RECOMMENDED_SERVICE_INVALID``."""
+    await AdminServiceRequestActions(db).reject_with_recommendation(
+        audit_actor(request, admin), request_id, body.recommended_service_id
+    )
+    await db.commit()
     return await AdminServiceRequestService(db).detail(request_id, detector)

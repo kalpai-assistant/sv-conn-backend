@@ -50,6 +50,7 @@ from app.models.pricing_config import PricingConfig
 from app.models.professional import Professional
 from app.models.provider_profile import KYCStatus, ProviderProfile
 from app.models.service import Service
+from app.models.service_request import ServiceRequest
 from app.models.user import AdminRole, User
 from app.services.admin_audit import (
     AUDIT_FIELDS,
@@ -67,6 +68,8 @@ from tests.test_admin_coupons import _coupon as _seed_coupon
 from tests.test_admin_force_cancel import _seed_booking
 from tests.test_admin_pricing import category as _pricing_category
 from tests.test_admin_pricing import seed_config
+from tests.test_admin_service_requests import _request as _seed_service_request
+from tests.test_admin_service_requests import _sp as _request_sp
 from tests.test_two_level_dispatch import _team_pro, _team_sp
 
 V1 = "/api/v1"
@@ -99,6 +102,7 @@ RECORD_MODELS = {
     "pricing_config": PricingConfig,
     "coupon": Coupon,
     "dispute": BookingDispute,
+    "service_request": ServiceRequest,
 }
 
 
@@ -777,6 +781,53 @@ async def _support_reassign_pro(db) -> Case:
     )
 
 
+async def _pending_service_request(db):
+    sp = await _request_sp(db)
+    category = Category(
+        name=f"Cat442 {uuid.uuid4().hex[:8]}", slug=f"cat442-{uuid.uuid4().hex[:8]}"
+    )
+    db.add(category)
+    await db.flush()
+    return sp, category, await _seed_service_request(db, sp, category)
+
+
+async def _service_request_reject(db) -> Case:
+    sp, _, request = await _pending_service_request(db)
+    return Case(
+        url=f"{A}/service-requests/{request.id}/reject",
+        body={"reason": "We already list this"},
+        action="service_request.reject",
+        target_type="service_request",
+        target_id=request.id,
+        sp_user_id=sp.id,
+        reason="We already list this",
+        before={"status": "PENDING", "rejection_reason": None},
+        after={"status": "REJECTED_WITH_REASON", "rejection_reason": "We already list this"},
+        details={},
+    )
+
+
+async def _service_request_recommend(db) -> Case:
+    sp, category, request = await _pending_service_request(db)
+    service = Service(category_id=category.id, name="Window cleaning", base_price=Decimal("499"))
+    db.add(service)
+    await db.flush()
+    return Case(
+        url=f"{A}/service-requests/{request.id}/reject-with-recommendation",
+        body={"recommended_service_id": str(service.id)},
+        action="service_request.reject_recommend",
+        target_type="service_request",
+        target_id=request.id,
+        sp_user_id=sp.id,
+        before={"status": "PENDING", "recommended_service_id": None},
+        after={
+            "status": "REJECTED_WITH_RECOMMENDATION",
+            "recommended_service_id": str(service.id),
+        },
+        details={},
+    )
+
+
 AUDITED_WRITE_ROUTES = {
     ("PATCH", "/admin/users/{user_id}/deactivate"): _deactivate,
     ("POST", "/admin/pros/{professional_id}/force-remove"): _force_remove,
@@ -814,6 +865,11 @@ AUDITED_WRITE_ROUTES = {
     ("POST", "/admin/bookings/{booking_id}/contacted"): _support_contacted,
     ("POST", "/admin/bookings/{booking_id}/retry-dispatch"): _support_retry_dispatch,
     ("POST", "/admin/bookings/{booking_id}/reassign-pro"): _support_reassign_pro,
+    ("POST", "/admin/service-requests/{request_id}/reject"): _service_request_reject,
+    (
+        "POST",
+        "/admin/service-requests/{request_id}/reject-with-recommendation",
+    ): _service_request_recommend,
 }
 
 
@@ -829,7 +885,7 @@ def test_every_admin_write_route_has_an_audit_case():
             if is_admin or path.startswith("/services"):
                 found.add((method, path))
     assert found == set(AUDITED_WRITE_ROUTES)
-    assert len(found) == 36
+    assert len(found) == 38
 
 
 @pytest.fixture

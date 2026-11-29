@@ -1,4 +1,5 @@
-"""The admin service request review queue (SVC-440). Read-only.
+"""The admin service request review queue (SVC-440). Read-only; the SVC-442
+rejects live in ``admin_service_request_actions.py`` and share these exceptions.
 
 One list and one count that can't disagree, since both read through
 ``_rows``. Like the KYC queue, a request whose SP account is deleted
@@ -55,6 +56,29 @@ class ServiceRequestNotFound(AppException):
             "Service request not found",
             status_code=status.HTTP_404_NOT_FOUND,
             code="SERVICE_REQUEST_NOT_FOUND",
+        )
+
+
+class ServiceRequestNotPending(AppException):
+    """SVC-442: someone already resolved it. ``details.status`` is what it is now."""
+
+    def __init__(self, current_status: str):
+        super().__init__(
+            "This service request is already resolved",
+            status_code=status.HTTP_409_CONFLICT,
+            code="SERVICE_REQUEST_NOT_PENDING",
+            details={"status": current_status},
+        )
+
+
+class RecommendedServiceInvalid(AppException):
+    """SVC-442: the recommended service doesn't exist or isn't active."""
+
+    def __init__(self):
+        super().__init__(
+            "Recommend an active catalog service",
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            code="RECOMMENDED_SERVICE_INVALID",
         )
 
 

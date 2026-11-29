@@ -80,8 +80,8 @@ this table and fails if a new `/admin` route isn't in it.
 
 | Roles | Routes |
 |---|---|
-| admin, ops, support | `GET /admin/providers/kyc/pending`, `/providers/kyc/pending/count`, `/providers/{id}/kyc`, `/pros/{id}/kyc`, `/bookings`, `/bookings/{id}`, `/bookings/{id}/timeline`, `/providers`, `/providers/{id}`, `/providers/{id}/team`, `/providers/{id}/invites`, `/pros`, `/pros/{id}`, `/actions`, `/providers/pending-settlements`, `/providers/{id}/payouts`, `/providers/{id}/payout-bookings`, `/payouts/providers`, `/payouts/export.csv`, `/pricing/categories`, `/pricing/config`, `/coupons`, `/coupons/{code}`, `/catalog`, `/catalog/categories/{id}`, `/catalog/services/{id}`, `/disputes`, `/disputes/bookings/{id}`, `/service-requests`, `/service-requests/count`, `/service-requests/{id}` (SVC-440, read-only); `POST /admin/disputes`, `/disputes/{id}/review`, `/disputes/{id}/resolve` (SVC-431; support's refunds are capped); the support console (SVC-433): `GET /admin/support/lookup`, `/support/customers/{id}`, `/bookings/{id}/notes`, `/bookings/{id}/eligible-pros`; `POST /admin/bookings/{id}/notes`, `/bookings/{id}/contacted`, `/bookings/{id}/retry-dispatch`, `/bookings/{id}/reassign-pro` |
-| admin, ops | `POST /admin/providers/{id}/kyc/verify` + `reject`, `POST /admin/pros/{id}/kyc/verify` + `reject`, `POST /admin/bookings/{id}/cancel`, `POST /admin/providers/{id}/payout` + `requeue-failed`, `POST /admin/pros/{id}/force-remove` + `reassign` (team edits, SVC-427), `POST /services`, `PATCH` + `DELETE /services/{id}`, `PATCH /admin/pricing/categories/{id}` + `/pricing/config/{key}` (SVC-428), `POST /admin/coupons`, `PATCH /admin/coupons/{code}`, `POST /admin/coupons/{code}/deactivate` + `activate` (SVC-429), `POST /admin/catalog/categories` + `/catalog/services`, `PATCH /admin/catalog/categories/{id}` + `/catalog/services/{id}`, `POST .../deactivate` + `activate` on both (SVC-430), `GET /admin/analytics/overview` + `/analytics/supply` (read-only dashboards, SVC-432) |
+| admin, ops, support | `GET /admin/providers/kyc/pending`, `/providers/kyc/pending/count`, `/providers/{id}/kyc`, `/pros/{id}/kyc`, `/bookings`, `/bookings/{id}`, `/bookings/{id}/timeline`, `/providers`, `/providers/{id}`, `/providers/{id}/team`, `/providers/{id}/invites`, `/pros`, `/pros/{id}`, `/actions`, `/providers/pending-settlements`, `/providers/{id}/payouts`, `/providers/{id}/payout-bookings`, `/payouts/providers`, `/payouts/export.csv`, `/pricing/categories`, `/pricing/config`, `/coupons`, `/coupons/{code}`, `/catalog`, `/catalog/categories/{id}`, `/catalog/services/{id}`, `/disputes`, `/disputes/bookings/{id}`, `/service-requests`, `/service-requests/count`, `/service-requests/{id}` (SVC-440); `POST /admin/disputes`, `/disputes/{id}/review`, `/disputes/{id}/resolve` (SVC-431; support's refunds are capped); the support console (SVC-433): `GET /admin/support/lookup`, `/support/customers/{id}`, `/bookings/{id}/notes`, `/bookings/{id}/eligible-pros`; `POST /admin/bookings/{id}/notes`, `/bookings/{id}/contacted`, `/bookings/{id}/retry-dispatch`, `/bookings/{id}/reassign-pro` |
+| admin, ops | `POST /admin/providers/{id}/kyc/verify` + `reject`, `POST /admin/pros/{id}/kyc/verify` + `reject`, `POST /admin/bookings/{id}/cancel`, `POST /admin/providers/{id}/payout` + `requeue-failed`, `POST /admin/pros/{id}/force-remove` + `reassign` (team edits, SVC-427), `POST /services`, `PATCH` + `DELETE /services/{id}`, `PATCH /admin/pricing/categories/{id}` + `/pricing/config/{key}` (SVC-428), `POST /admin/coupons`, `PATCH /admin/coupons/{code}`, `POST /admin/coupons/{code}/deactivate` + `activate` (SVC-429), `POST /admin/catalog/categories` + `/catalog/services`, `PATCH /admin/catalog/categories/{id}` + `/catalog/services/{id}`, `POST .../deactivate` + `activate` on both (SVC-430), `GET /admin/analytics/overview` + `/analytics/supply` (read-only dashboards, SVC-432), `GET /admin/service-requests/service-search`, `POST /admin/service-requests/{id}/reject` + `reject-with-recommendation` (SVC-442) |
 | admin, support | `GET /admin/users` |
 | admin | `GET /admin/audit`, `/audit/filters`, `PATCH /admin/users/{id}/deactivate`, `POST /admin/providers/{id}/payout/requeue-reversed` (a reversal is a compliance signal, SVC-426), `POST /admin/app-versions/{platform}/release` (also the CI token) |
 
@@ -235,9 +235,9 @@ columns are edited at `/admin/pricing`, not here.
 ## Service requests (SVC-440)
 
 The review queue for SPs' proposed catalog services (`service_requests`, SVC-436).
-Read-only so far: every role reads, and nothing here writes or audits. Approve
-(SVC-441) and the two rejects (SVC-442) are separate routes, admin + ops only, and
-support never gets them, so the console shows support a read-only line.
+Every role reads. The two rejects and the picker's catalog search (SVC-442) are
+admin + ops only, and support gets 403, so the console shows support a read-only
+line. Approve (SVC-441) isn't a route yet.
 
 `GET /admin/service-requests` lists requests and `GET /admin/service-requests/count`
 returns `{"count": n}`, how many rows the list has across all pages. Both read
@@ -296,6 +296,50 @@ nothing on an SP stores one.
   hold fewer than 5. The other SP's name is shown here (admins may see it); the SP-side
   `/catalog/similarity` never returns it.
 - `resolved_by` isn't returned.
+
+### Rejecting (SVC-442)
+
+`POST /admin/service-requests/{id}/reject` with `{"reason": "…"}`, and
+`POST /admin/service-requests/{id}/reject-with-recommendation` with
+`{"recommended_service_id": "…"}`. Both return 200 with the updated detail above
+(status set, `resolved_at` filled, both similar lists `[]`), so the console needs
+no second fetch.
+
+- **Reason:** trimmed, then 1–500 characters. Empty, whitespace-only or over 500
+  after trimming is a 422 (FastAPI's validation body). The SP will see it (SVC-439).
+- **Errors, in this order:** 404 `SERVICE_REQUEST_NOT_FOUND`; 409
+  `SERVICE_REQUEST_NOT_PENDING` with `details: {"status": "<current>"}` when anyone
+  has resolved it already; for the recommendation, 422 `RECOMMENDED_SERVICE_INVALID`
+  when the service doesn't exist or isn't active (any category is fine). A refused
+  call writes nothing: no resolution, no audit row, no ban.
+- **One transaction:** the request row is locked, the resolution written
+  (`resolved_by` = the admin, `resolved_at` = Postgres `now()`), then SVC-436's spam
+  check runs on the SP (both kinds count, and it may ban the SP from submitting),
+  then the audit row, then the commit.
+- **Audit:** target type `service_request`, target id the request; actions
+  `service_request.reject` (reason = the reason) and `service_request.reject_recommend` (no reason);
+  `sp_user_id` = the SP; before/after hold `status`, `rejection_reason`,
+  `recommended_service_id`, `resolved_by`, `resolved_at`. `details` is
+  `{"ban": {"banned_until", "reason"}}` when the spam check banned (or extended a
+  ban), else `{}`.
+- **No push yet.** SVC-439 adds the SP's notification for every resolution.
+
+`GET /admin/service-requests/service-search?q=window&limit=20` is the recommend
+picker's search: active services in any category, ranked by pg_trgm
+`word_similarity(q, name)`, kept at 0.4 or more, ordered by score, then name, then
+id. `q` is at most 100 characters, trimmed, and under 2 characters returns `[]`; `limit`
+is 1–50 (default 20); anything else is a 422. A row has no score:
+
+```json
+[{"service_id": "…", "service_name": "Window cleaning", "category_name": "Cleaning",
+  "base_price": 499.0, "price_unit": "PER_VISIT"}]
+```
+
+`word_similarity` matches a typed prefix or typo against one word of a name ("win" →
+Window cleaning 0.75, "plumbr" → its service at ~0.7). A multi-word query ranks by
+its best-matching word, so "deep clean sofa" can put a deep clean above Sofa cleaning.
+The console pre-fills the picker with the detail's top 3 similar services and searches
+only once the admin types 2 characters.
 
 ## Disputes and refunds (SVC-431)
 
