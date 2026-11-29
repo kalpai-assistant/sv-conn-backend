@@ -1,12 +1,15 @@
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request, status
+from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
-from app.dependencies import require_roles
+from app.dependencies import get_current_user, get_redis, require_roles
 from app.models.service import Service
 from app.models.user import User
+from app.schemas.from_prices import ServiceFromPrice
+from app.schemas.ranking import ServiceProvidersResponse
 from app.schemas.service import (
     CategoryResponse,
     CreateServiceRequest,
@@ -16,6 +19,8 @@ from app.schemas.service import (
 )
 from app.services.admin_audit import audit_actor, audit_admin_action, snapshot
 from app.services.catalog_service import CatalogService
+from app.services.from_price_service import FromPriceService
+from app.services.ranking_service import RankingService
 
 router = APIRouter(tags=["Catalog"])
 
@@ -44,6 +49,41 @@ async def list_services(
     return await CatalogService(db).list_services(category_id=category_id)
 
 
+# Declared before /services/{service_id}: routes match in order, and that one
+# would take "from-prices" as a service_id and 422 on the UUID.
+@router.get("/services/from-prices", response_model=list[ServiceFromPrice])
+async def service_from_prices(
+    lat: float = Query(..., ge=-90, le=90),
+    lng: float = Query(..., ge=-180, le=180),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    redis: Redis = Depends(get_redis),
+):
+    """The service tiles' "from ₹X" for a customer at (lat, lng) (SVC-415), one
+    entry per ACTIVE service, in one request.
+
+    - ``from_price``: the lowest price among the SPs the "pick your SP" sheet
+      could list right now (in-range prices first; the lowest out-of-range one
+      only when the service has no in-range price), or null when nobody is
+      listable now.
+    - ``served``: some SP covers this point with an active price, online or
+      not. Null ``from_price`` + ``served`` = "No pros online right now";
+      not ``served`` = "Coming soon".
+    - ``variants`` (SVC-496): every active variant, in sort_order, with its own
+      ``from_price`` by the same rule (its lowest in-range price, else its
+      lowest), or null when nobody listable prices it: grey that option out.
+      ``outside_recommended_range`` is true when that value is the lowest
+      out-of-range price because no listable SP is in range for the option.
+      The header uses the service ``from_price``, not the lowest variant: an
+      in-range price wins over another variant's cheaper out-of-range one.
+
+    A service_id missing from the list is an inactive service: show its
+    catalogue price. Cached per point (lat/lng to 4 decimals) for 10 minutes.
+    Needs a login, like the sheet.
+    """
+    return await FromPriceService(db, redis).from_prices(lat, lng)
+
+
 @router.get("/services/{service_id}", response_model=ServiceDetailResponse)
 async def get_service(
     service_id: UUID,
@@ -58,6 +98,33 @@ async def get_service(
     request.
     """
     return await CatalogService(db).get_service_detail(service_id)
+
+
+@router.get("/services/{service_id}/providers", response_model=ServiceProvidersResponse)
+async def rank_service_providers(
+    service_id: UUID,
+    lat: float = Query(..., ge=-90, le=90),
+    lng: float = Query(..., ge=-180, le=180),
+    limit: int = Query(50, ge=1, le=50),
+    variant_id: UUID | None = Query(None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """The SPs a customer at (lat, lng) can book this service with, best first
+    (SVC-409): the ones dispatch would offer it to that have an active price
+    for the variant, each with its price, signals, score and up to three "why"
+    chips.
+
+    Prices are per variant (SVC-480): ``variant_id``, else the service's first
+    active variant, the one a booking without a variant is billed for. A service
+    whose variants are all switched off has no variant to price, so it lists
+    nobody.
+
+    Needs a login, unlike the catalog: each row's distance is measured from the
+    SP's service-area centre. 404 for an unknown or inactive service, and for a
+    ``variant_id`` that isn't an active variant of this service.
+    """
+    return await RankingService(db).rank_providers(service_id, lat, lng, limit, variant_id)
 
 
 @router.post("/services", response_model=ServiceResponse, status_code=status.HTTP_201_CREATED)
@@ -96,10 +163,14 @@ async def update_service(
 ):
     """Admin or ops: update a catalog service."""
     before = snapshot("service", await db.get(Service, service_id))
-    service = await CatalogService(db).update_service(
+    service, synced_variant = await CatalogService(db).update_service(
         service_id=service_id,
         **request.model_dump(exclude_none=True),
     )
+    after = snapshot("service", service)
+    if synced_variant is not None:
+        # SVC-480: the single variant followed the price, in this same row.
+        before["variant"], after["variant"] = synced_variant
     await audit_admin_action(
         db,
         audit_actor(http_request, current_user),
@@ -107,7 +178,7 @@ async def update_service(
         target_type="service",
         target_id=service_id,
         before=before,
-        after=snapshot("service", service),
+        after=after,
     )
     return service
 

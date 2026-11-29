@@ -34,6 +34,7 @@ from app.models.professional import Professional
 from app.models.provider_profile import KYCStatus, PayoutMethod, ProviderProfile
 from app.models.provider_service import ProviderService as ProviderServiceModel
 from app.models.service import Service
+from app.models.sp_service_pricing import SpServicePricing
 from app.models.user import User
 from app.utils import storage
 from app.utils.encryption import decrypt, encrypt
@@ -434,6 +435,10 @@ class ProviderService:
         # Going OFFLINE is always allowed regardless of geo state.
         if is_online and profile.service_area_center is None:
             raise ServiceAreaMissing()
+        # SVC-484: only an off → on switch starts the clock. Staying on, or
+        # switching off, leaves it alone ("online 10 min" also tests is_online).
+        if is_online and not profile.is_online:
+            profile.online_since = datetime.now(UTC)
         profile.is_online = is_online
         # SVC-320 PR 3: the SP's Pro-for-self is the same person, so it follows
         # this toggle. One switch for one person; /pros/me/online on a
@@ -532,6 +537,19 @@ class ProviderService:
 
         await self.db.delete(sub)
         await self.db.flush()
+        # SVC-412: switch the SP's prices for this service off, in the same
+        # transaction, and keep the amounts. An active price then always means
+        # "on offer now", and a re-subscribe doesn't relist the SP at a price it
+        # hasn't looked at: it switches each variant back on itself.
+        await self.db.execute(
+            update(SpServicePricing)
+            .where(
+                SpServicePricing.sp_id == provider_user_id,
+                SpServicePricing.service_id == service_id,
+                SpServicePricing.is_active.is_(True),
+            )
+            .values(is_active=False, updated_at=func.now())
+        )
 
     async def list_subscriptions(self, provider_user_id: uuid.UUID) -> list[ProviderServiceModel]:
         """Return the provider's current service subscriptions."""
@@ -751,6 +769,7 @@ class ProviderService:
             profile.kyc_status = KYCStatus.VERIFIED
             profile.kyc_reviewed_at = datetime.now(UTC)
             profile.kyc_reviewed_by = uuid.UUID(settings.KYC_VERIFIER_BOT_USER_ID)
+            profile.start_boost()  # SVC-414; submit_kyc flushes it with the rest
             # Structured event so we can grep the audit trail for AI-driven
             # transitions later — "who reviewed this" is answerable via the
             # kyc_reviewed_by FK, but "why did the AI say auto_approve" needs
@@ -765,11 +784,16 @@ class ProviderService:
             )
 
     async def verify_kyc(self, user_id: uuid.UUID) -> ProviderProfile:
-        """Admin-only: approve a provider's submitted KYC."""
+        """Admin-only: approve a provider's submitted KYC, and start its new-SP
+        boost if this is its first approval (SVC-414). The boost isn't in
+        ``_verify_row``, which a team Pro's approval shares: a Pro's KYC must
+        not boost its SP."""
         profile = await self.get_profile(user_id)
         if profile is None:
             raise UserNotFound(user_id)
         await self._verify_row(profile)
+        profile.start_boost()
+        await self.db.flush()
         return profile
 
     async def reject_kyc(self, user_id: uuid.UUID, reason: str) -> ProviderProfile:

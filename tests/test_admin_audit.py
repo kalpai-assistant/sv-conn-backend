@@ -17,6 +17,7 @@ test's own admin or target.
 
 import json
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -45,11 +46,13 @@ from app.models.app_version import AppPlatform, AppVersion
 from app.models.booking import Booking, BookingStatus, PaymentStatus, SettlementStatus
 from app.models.booking_dispute import BookingDispute
 from app.models.category import Category
+from app.models.commission_change import CommissionChange
 from app.models.coupon import Coupon
 from app.models.pricing_config import PricingConfig
 from app.models.professional import Professional
 from app.models.provider_profile import KYCStatus, ProviderProfile
 from app.models.service import Service
+from app.models.service_variant import ServiceVariant
 from app.models.user import AdminRole, User
 from app.services.admin_audit import (
     AUDIT_FIELDS,
@@ -59,6 +62,7 @@ from app.services.admin_audit import (
     is_blocked_field,
     snapshot,
 )
+from app.services.commission_changes import NOTICE_DAYS, today_ist
 from tests.conftest import TEST_DATABASE_URL
 from tests.factories.user_factory import UserFactory
 from tests.test_accept_contract import _booking, _eligible_provider, _service
@@ -99,6 +103,8 @@ RECORD_MODELS = {
     "pricing_config": PricingConfig,
     "coupon": Coupon,
     "dispute": BookingDispute,
+    "service_variant": ServiceVariant,
+    "commission_change": CommissionChange,
 }
 
 
@@ -169,6 +175,9 @@ class Case:
     before: dict | None = None
     after: dict | None = None
     details: dict | None = None
+    # For a create whose response isn't the created row (a variant create
+    # returns its service): picks the target id out of the response body.
+    target_from: Callable[[dict], str] | None = None
 
 
 async def _deactivate(db) -> Case:
@@ -655,6 +664,144 @@ async def _catalog_service_activate(db) -> Case:
     )
 
 
+async def _catalog_variant(
+    db, *, is_active: bool = True, second: bool = False
+) -> tuple[Service, ServiceVariant]:
+    """A service at 499 with one variant at 499 (20%), and optionally a second
+    active one at 599, so the first can be switched off."""
+    service = await _catalog_service(db)
+    variant = ServiceVariant(
+        service_id=service.id,
+        label="Aud V",
+        base_price=Decimal("499.00"),
+        platform_commission=Decimal("99.80"),
+        provider_payout=Decimal("399.20"),
+        sort_order=0,
+        is_active=is_active,
+    )
+    db.add(variant)
+    if second:
+        db.add(
+            ServiceVariant(
+                service_id=service.id,
+                label="Aud V2",
+                base_price=Decimal("599.00"),
+                platform_commission=Decimal("119.80"),
+                provider_payout=Decimal("479.20"),
+                sort_order=1,
+            )
+        )
+    await db.flush()
+    return service, variant
+
+
+async def _catalog_variant_create(db) -> Case:
+    service = await _catalog_service(db)
+    return Case(
+        url=f"{A}/catalog/services/{service.id}/variants",
+        body={"label": "Aud New", "base_price": "499", "commission_pct": "20"},
+        status=201,
+        action="variant.create",
+        target_type="service_variant",
+        target_from=lambda body: next(v["id"] for v in body["variants"]),
+        after={
+            "label": "Aud New",
+            "base_price": 499.0,
+            "platform_commission": 99.8,
+            "provider_payout": 399.2,
+            "gst_percent": 0.0,
+            "is_active": True,
+        },
+        details={"service_id": str(service.id), "commission_pct": 20.0},
+    )
+
+
+async def _catalog_variant_update(db) -> Case:
+    service, variant = await _catalog_variant(db)
+    return Case(
+        url=f"{A}/catalog/services/{service.id}/variants/{variant.id}",
+        # SVC-486: an increase is never a PATCH, so this is a decrease.
+        body={"commission_pct": "15"},
+        action="variant.update",
+        target_type="service_variant",
+        target_id=variant.id,
+        before={"platform_commission": 99.8, "provider_payout": 399.2},
+        after={"platform_commission": 74.85, "provider_payout": 424.15},
+        details={"old_pct": 20.0, "new_pct": 15.0},
+    )
+
+
+async def _commission_change_schedule(db) -> Case:
+    service, variant = await _catalog_variant(db)
+    effective = (today_ist() + timedelta(days=NOTICE_DAYS)).isoformat()
+    return Case(
+        url=f"{A}/catalog/services/{service.id}/variants/{variant.id}/commission-changes",
+        body={"new_pct": "25", "effective_from": effective},
+        status=201,
+        action="commission_change.schedule",
+        target_type="commission_change",
+        before=None,
+        after={
+            "service_variant_id": str(variant.id),
+            "old_pct": 20.0,
+            "new_pct": 25.0,
+            "effective_from": effective,
+            "status": "scheduled",
+        },
+        details={"service_variant_id": str(variant.id), "applied_now": False},
+    )
+
+
+async def _commission_change_cancel(db) -> Case:
+    service, variant = await _catalog_variant(db)
+    author = await UserFactory.create(db, role="admin")
+    change = CommissionChange(
+        service_variant_id=variant.id,
+        old_pct=Decimal("20"),
+        new_pct=Decimal("25"),
+        effective_from=today_ist() + timedelta(days=NOTICE_DAYS),
+        status="scheduled",
+        created_by=author.id,
+    )
+    db.add(change)
+    await db.flush()
+    return Case(
+        url=(
+            f"{A}/catalog/services/{service.id}/variants/{variant.id}"
+            f"/commission-changes/{change.id}/cancel"
+        ),
+        action="commission_change.cancel",
+        target_type="commission_change",
+        target_id=change.id,
+        before={"status": "scheduled"},
+        after={"status": "cancelled"},
+    )
+
+
+async def _catalog_variant_deactivate(db) -> Case:
+    service, variant = await _catalog_variant(db, second=True)
+    return Case(
+        url=f"{A}/catalog/services/{service.id}/variants/{variant.id}/deactivate",
+        action="variant.deactivate",
+        target_type="service_variant",
+        target_id=variant.id,
+        before={"is_active": True, "service_base_price": 499.0},
+        after={"is_active": False, "service_base_price": 599.0},
+    )
+
+
+async def _catalog_variant_activate(db) -> Case:
+    service, variant = await _catalog_variant(db, is_active=False, second=True)
+    return Case(
+        url=f"{A}/catalog/services/{service.id}/variants/{variant.id}/activate",
+        action="variant.activate",
+        target_type="service_variant",
+        target_id=variant.id,
+        before={"is_active": False},
+        after={"is_active": True},
+    )
+
+
 async def _disputed_booking(db, status="RAISED") -> tuple[Booking, BookingDispute]:
     _, booking = await _unpaid_booking(db, status=BookingStatus.CANCELLED)
     dispute = BookingDispute(
@@ -807,6 +954,28 @@ AUDITED_WRITE_ROUTES = {
     ("PATCH", "/admin/catalog/services/{service_id}"): _catalog_service_update,
     ("POST", "/admin/catalog/services/{service_id}/deactivate"): _catalog_service_deactivate,
     ("POST", "/admin/catalog/services/{service_id}/activate"): _catalog_service_activate,
+    ("POST", "/admin/catalog/services/{service_id}/variants"): _catalog_variant_create,
+    (
+        "PATCH",
+        "/admin/catalog/services/{service_id}/variants/{variant_id}",
+    ): _catalog_variant_update,
+    (
+        "POST",
+        "/admin/catalog/services/{service_id}/variants/{variant_id}/deactivate",
+    ): _catalog_variant_deactivate,
+    (
+        "POST",
+        "/admin/catalog/services/{service_id}/variants/{variant_id}/activate",
+    ): _catalog_variant_activate,
+    (
+        "POST",
+        "/admin/catalog/services/{service_id}/variants/{variant_id}/commission-changes",
+    ): _commission_change_schedule,
+    (
+        "POST",
+        "/admin/catalog/services/{service_id}/variants/{variant_id}"
+        "/commission-changes/{change_id}/cancel",
+    ): _commission_change_cancel,
     ("POST", "/admin/disputes"): _dispute_create,
     ("POST", "/admin/disputes/{dispute_id}/review"): _dispute_review,
     ("POST", "/admin/disputes/{dispute_id}/resolve"): _dispute_resolve,
@@ -829,7 +998,7 @@ def test_every_admin_write_route_has_an_audit_case():
             if is_admin or path.startswith("/services"):
                 found.add((method, path))
     assert found == set(AUDITED_WRITE_ROUTES)
-    assert len(found) == 36
+    assert len(found) == 42
 
 
 @pytest.fixture
@@ -881,7 +1050,10 @@ async def test_write_route_writes_exactly_one_correct_row(
     assert r.status_code == case.status, r.text
 
     [row] = await _rows(db_session, admin_user_id=admin.id)
-    target_id = case.target_id if case.target_id is not None else r.json()["id"]
+    if case.target_from is not None:
+        target_id = case.target_from(r.json())
+    else:
+        target_id = case.target_id if case.target_id is not None else r.json()["id"]
     assert (row.action, row.target_type, row.target_id) == (
         case.action,
         case.target_type,

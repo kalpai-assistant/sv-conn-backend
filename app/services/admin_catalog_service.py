@@ -50,6 +50,7 @@ from app.schemas.admin_catalog import (
     AdminCategoryCreate,
     AdminCategoryDetail,
     AdminCategoryUpdate,
+    AdminPendingCommissionChange,
     AdminServiceCreate,
     AdminServiceDetail,
     AdminServiceUpdate,
@@ -58,6 +59,13 @@ from app.schemas.admin_catalog import (
 from app.seed_data.catalog_icons import CATALOG_ICON_KEYS
 from app.services.account_service import _LIVE_STATUSES
 from app.services.admin_audit import AuditActor, audit_admin_action, snapshot
+from app.services.commission import rounded_commission_pct
+from app.services.commission_changes import scheduled_changes
+from app.services.standard_variant import (
+    refuse_price_on_multi_variant,
+    standard_variant,
+    sync_single_variant_price,
+)
 from app.utils.money import to_decimal
 
 # What a category create records. SVC-428's pricing fields are on the same
@@ -250,6 +258,18 @@ _SERVICE_ROW_COLUMNS = (
 )
 
 
+def _pending(change) -> AdminPendingCommissionChange | None:
+    """A variant's scheduled commission change for the editor (SVC-486)."""
+    if change is None:
+        return None
+    return AdminPendingCommissionChange(
+        id=change.id,
+        new_pct=float(change.new_pct),
+        effective_from=change.effective_from,
+        created_at=change.created_at,
+    )
+
+
 def _service_row(row, variants: dict, bookings: dict) -> AdminCatalogServiceRow:
     return AdminCatalogServiceRow(
         id=row.id,
@@ -356,6 +376,7 @@ class AdminCatalogService:
             )
         ).all()
         active_bookings = await self._active_bookings(service_id)
+        pending = await scheduled_changes(self.db, [v.id for v in variant_rows])
         return AdminServiceDetail(
             id=service.id,
             category_id=service.category_id,
@@ -380,9 +401,15 @@ class AdminCatalogService:
                     duration_minutes=v.duration_minutes,
                     sort_order=v.sort_order,
                     is_active=v.is_active,
+                    platform_commission=float(v.platform_commission),
+                    provider_payout=float(v.provider_payout),
+                    commission_pct=float(rounded_commission_pct(v)),
+                    gst_percent=float(v.gst_percent),
+                    pending_commission_change=_pending(pending.get(v.id)),
                 )
                 for v in variant_rows
             ],
+            priced_per_variant=len(variant_rows) >= 2,
         )
 
     # -- category writes --------------------------------------------------------
@@ -521,6 +548,7 @@ class AdminCatalogService:
         await self._check_service_name_free(name, body.category_id, exclude=None)
 
         service = Service(
+            id=uuid.uuid4(),
             category_id=body.category_id,
             name=name,
             description=description,
@@ -531,7 +559,8 @@ class AdminCatalogService:
             icon_key=icon_key,
             is_active=body.is_active,
         )
-        self.db.add(service)
+        # SVC-480: every service has a variant, so SPs can price it.
+        self.db.add_all([service, standard_variant(service)])
         await self.db.flush()
         await audit_admin_action(
             self.db,
@@ -577,6 +606,9 @@ class AdminCatalogService:
         _unit_and_qty(new["price_unit"], new["min_qty"])
 
         changed = [f for f in SERVICE_EDITABLE if new[f] != old[f]]
+        if "base_price" in changed:
+            # SVC-481: 2+ variants are priced per variant. The same value is fine.
+            await refuse_price_on_multi_variant(self.db, service.id)
         if "category_id" in changed:
             await self._check_service_category(new["category_id"], active=service.is_active)
         elif "name" in changed:
@@ -589,14 +621,22 @@ class AdminCatalogService:
             for field in changed:
                 setattr(service, field, new[field])
             await self.db.flush()
+            before = {f: old[f] for f in changed}
+            after = {f: new[f] for f in changed}
+            if "base_price" in changed:
+                # SVC-480: a single-variant service's one variant follows the
+                # price, recorded in this same row. 2+ variants: untouched.
+                synced = await sync_single_variant_price(self.db, service.id, new["base_price"])
+                if synced is not None:
+                    before["variant"], after["variant"] = synced
             await audit_admin_action(
                 self.db,
                 actor,
                 action="service.update",
                 target_type="service",
                 target_id=service.id,
-                before={f: old[f] for f in changed},
-                after={f: new[f] for f in changed},
+                before=before,
+                after=after,
             )
         return await self.service_detail(service.id)
 
