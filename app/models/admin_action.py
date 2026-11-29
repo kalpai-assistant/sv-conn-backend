@@ -45,6 +45,12 @@ ADMIN_ACTIONS = (
     "booking.contacted",
     "booking.retry_dispatch",
     "booking.reassign_pro",
+    "variant.create",
+    "variant.update",
+    "variant.deactivate",
+    "variant.activate",
+    "commission_change.schedule",
+    "commission_change.cancel",
     "service_request.reject",
     "service_request.reject_recommend",
 )
@@ -59,6 +65,8 @@ ADMIN_ACTION_TARGET_TYPES = (
     "pricing_config",
     "coupon",
     "dispute",
+    "service_variant",
+    "commission_change",
     "service_request",
 )
 

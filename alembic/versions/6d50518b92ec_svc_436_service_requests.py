@@ -17,7 +17,7 @@ are only ever soft-deleted.
 Neither table is read by the SVC-432 analytics matviews.
 
 Revision ID: 6d50518b92ec
-Revises: 66ca0b0a9c76
+Revises: 0e045a45bba2
 Create Date: 2026-11-27 23:30:00.000000
 """
 
@@ -28,7 +28,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "6d50518b92ec"
-down_revision: str | None = "66ca0b0a9c76"
+down_revision: str | None = "0e045a45bba2"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

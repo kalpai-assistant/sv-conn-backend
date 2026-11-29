@@ -1,6 +1,6 @@
 """
 Migration round trips on a scratch database (SVC-319, SVC-339, SVC-340, SVC-320,
-SVC-344, SVC-333, SVC-329, SVC-366).
+SVC-344, SVC-333, SVC-329, SVC-366, SVC-408, SVC-480, SVC-418, SVC-414).
 
 The rest of the suite builds its schema with ``Base.metadata.create_all``, and CI
 only ever runs ``alembic upgrade head`` — so a migration's ``downgrade()`` is not
@@ -15,6 +15,7 @@ this one. The scratch database reaches it through ``ALEMBIC_DATABASE_URL``,
 which ``env.py`` honours in online mode.
 """
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -22,6 +23,7 @@ import re
 import subprocess
 import sys
 import uuid
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -90,15 +92,19 @@ def scratch_db():
         admin.dispose()
 
 
-def _alembic(url: URL, *args: str) -> None:
+def _alembic_result(url: URL, *args: str) -> subprocess.CompletedProcess:
     env = {**os.environ, "ALEMBIC_DATABASE_URL": url.render_as_string(hide_password=False)}
-    result = subprocess.run(
+    return subprocess.run(
         [sys.executable, "-m", "alembic", *args],
         cwd=REPO_ROOT,
         env=env,
         capture_output=True,
         text=True,
     )
+
+
+def _alembic(url: URL, *args: str) -> None:
+    result = _alembic_result(url, *args)
     assert result.returncode == 0, f"alembic {' '.join(args)} failed:\n{result.stderr}"
 
 
@@ -1603,9 +1609,1268 @@ def test_svc_433_adds_notes_and_the_retry_column_and_round_trips(scratch_db):
     assert _matviews(scratch_db) == views_before
 
 
+# --- SVC-408: sp_service_pricing, SP boost columns, bookings.locked_price ---------
+
+
+SVC_408 = "ed0ba663c93c"
+BEFORE_SVC_408 = SVC_433
+SVC_408_FILE = (
+    REPO_ROOT / "alembic" / "versions" / "ed0ba663c93c_svc_408_marketplace_pricing_data_model.py"
+)
+
+
+def test_svc_408_frozen_check_matches_the_model():
+    from app.models.price_unit import PRICE_UNIT_CHECK
+
+    spec = importlib.util.spec_from_file_location("svc_408_migration", SVC_408_FILE)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module.PRICE_UNIT_CHECK == PRICE_UNIT_CHECK
+
+
+def _seed_before_svc_408(url: URL) -> dict:
+    """A provider and two bookings, one with a coupon discount, before SVC-408."""
+    ids = {key: uuid.uuid4() for key in ("consumer", "sp", "address", "plain", "discounted")}
+    engine = create_engine(url)
+    try:
+        with engine.begin() as conn:
+            for key, role in (("consumer", "CONSUMER"), ("sp", "PROVIDER")):
+                conn.execute(
+                    text(
+                        "INSERT INTO users (id, phone, role, is_active) "
+                        "VALUES (:id, :phone, :role, true)"
+                    ),
+                    {"id": ids[key], "phone": f"+9{ids[key].int % 10**11:011d}", "role": role},
+                )
+            conn.execute(
+                text(
+                    "INSERT INTO provider_profiles (id, user_id, service_area_radius_km, "
+                    "avg_rating, total_completed_jobs, kyc_status, is_online) "
+                    "VALUES (:id, :user_id, 10, 4.5, 7, 'VERIFIED', true)"
+                ),
+                {"id": uuid.uuid4(), "user_id": ids["sp"]},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO addresses (id, user_id, label, full_address, is_default) "
+                    "VALUES (:id, :user_id, 'Home', '1 Test Road', true)"
+                ),
+                {"id": ids["address"], "user_id": ids["consumer"]},
+            )
+            for key, amount, discount in (
+                ("plain", "499.00", "0"),
+                ("discounted", "1000.00", "200.00"),
+            ):
+                conn.execute(
+                    text(
+                        "INSERT INTO bookings (id, consumer_id, provider_id, consumer_address_id, "
+                        "status, service_amount, platform_commission, provider_payout, "
+                        "payment_status, discount_amount, tip_amount) "
+                        "VALUES (:id, :consumer, :sp, :address, 'COMPLETED', :amount, "
+                        ":amount * 0.2, :amount * 0.8, 'PAID', :discount, 0)"
+                    ),
+                    {
+                        "id": ids[key],
+                        "consumer": ids["consumer"],
+                        "sp": ids["sp"],
+                        "address": ids["address"],
+                        "amount": Decimal(amount),
+                        "discount": Decimal(discount),
+                    },
+                )
+    finally:
+        engine.dispose()
+    return ids
+
+
+def test_svc_408_adds_pricing_schema_backfills_and_round_trips(scratch_db):
+    _alembic(scratch_db, "upgrade", BEFORE_SVC_408)
+    ids = _seed_before_svc_408(scratch_db)
+    tables = ("bookings", "provider_profiles")
+    before = {t: _shape(scratch_db, t) for t in tables}
+    checks_before = {t: _check_constraints(scratch_db, t) for t in tables}
+    views_before = _matviews(scratch_db)
+
+    _alembic(scratch_db, "upgrade", SVC_408)
+    after = {t: _shape(scratch_db, t) for t in tables}
+    assert set(after["bookings"]["columns"]) - set(before["bookings"]["columns"]) == {
+        ("locked_price", "NUMERIC(12, 2)", False),
+    }
+    assert set(after["provider_profiles"]["columns"]) - set(
+        before["provider_profiles"]["columns"]
+    ) == {
+        ("boost_eligible_at", "TIMESTAMP", True),
+        ("boost_completed_jobs_count", "INTEGER", False),
+    }
+    for t in tables:
+        assert {k: v for k, v in after[t].items() if k != "columns"} == {
+            k: v for k, v in before[t].items() if k != "columns"
+        }
+
+    # Existing rows: locked_price is the pre-discount service_amount, not the net.
+    locked = {
+        row["id"]: (row["locked_price"], row["service_amount"])
+        for row in _query(scratch_db, "SELECT id, locked_price, service_amount FROM bookings")
+    }
+    assert locked == {
+        ids["plain"]: (Decimal("499.00"), Decimal("499.00")),
+        ids["discounted"]: (Decimal("1000.00"), Decimal("1000.00")),
+    }
+    [sp] = _query(
+        scratch_db, "SELECT boost_eligible_at, boost_completed_jobs_count FROM provider_profiles"
+    )
+    assert dict(sp) == {"boost_eligible_at": None, "boost_completed_jobs_count": 0}
+
+    pricing = _shape(scratch_db, "sp_service_pricing")
+    assert pricing["columns"] == sorted(
+        [
+            ("id", "UUID", False),
+            ("sp_id", "UUID", False),
+            ("service_id", "UUID", False),
+            ("price_amount", "NUMERIC(12, 2)", False),
+            ("price_unit", "VARCHAR(16)", False),
+            ("is_active", "BOOLEAN", False),
+            ("created_at", "TIMESTAMP", False),
+            ("updated_at", "TIMESTAMP", False),
+        ]
+    )
+    assert pricing["primary_key"] == ["id"]
+    assert pricing["foreign_keys"] == sorted(
+        [
+            (
+                "fk_sp_service_pricing_service_id",
+                ("service_id",),
+                "services",
+                ("id",),
+                "RESTRICT",
+            ),
+            (
+                "fk_sp_service_pricing_sp_id",
+                ("sp_id",),
+                "provider_profiles",
+                ("user_id",),
+                "RESTRICT",
+            ),
+        ]
+    )
+    assert pricing["unique_constraints"] == [
+        ("uq_sp_service_pricing_sp_service", ("sp_id", "service_id"))
+    ]
+    assert (
+        "ix_sp_service_pricing_service_active",
+        ("service_id", "is_active"),
+        False,
+        "None",
+    ) in pricing["indexes"]
+    assert _check_constraints(scratch_db, "sp_service_pricing") == {
+        "ck_sp_service_pricing_price_unit"
+    }
+    # A booking written without locked_price is refused, not defaulted.
+    _refused_by(
+        scratch_db,
+        f"INSERT INTO bookings (id, consumer_id, consumer_address_id, status, service_amount, "
+        f"platform_commission, provider_payout, payment_status, discount_amount, tip_amount) "
+        f"VALUES ('{uuid.uuid4()}', '{ids['consumer']}', '{ids['address']}', 'REQUESTED', "
+        f"100, 20, 80, 'PENDING', 0, 0)",
+        "locked_price",
+    )
+    # New columns leave the SVC-432 analytics views as they were.
+    assert _matviews(scratch_db) == views_before
+
+    _alembic(scratch_db, "downgrade", BEFORE_SVC_408)
+    assert {t: _shape(scratch_db, t) for t in tables} == before
+    assert {t: _check_constraints(scratch_db, t) for t in tables} == checks_before
+    engine = create_engine(scratch_db)
+    try:
+        assert not inspect(engine).has_table("sp_service_pricing")
+    finally:
+        engine.dispose()
+    assert _matviews(scratch_db) == views_before
+
+
+# --- SVC-479: bookings.chosen_sp_id ------------------------------------------------
+
+
+SVC_479 = "d9bbf36bb62a"
+BEFORE_SVC_479 = SVC_408
+
+
+def test_svc_479_adds_chosen_sp_id_and_round_trips(scratch_db):
+    _alembic(scratch_db, "upgrade", BEFORE_SVC_408)
+    ids = _seed_before_svc_408(scratch_db)
+    _alembic(scratch_db, "upgrade", BEFORE_SVC_479)
+    before = _shape(scratch_db, "bookings")
+    views_before = _matviews(scratch_db)
+
+    _alembic(scratch_db, "upgrade", SVC_479)
+    after = _shape(scratch_db, "bookings")
+    assert ("chosen_sp_id", "UUID", True) in after["columns"]
+    assert (
+        "fk_bookings_chosen_sp_id",
+        ("chosen_sp_id",),
+        "provider_profiles",
+        ("user_id",),
+        "RESTRICT",
+    ) in after["foreign_keys"]
+    assert (
+        "ix_bookings_chosen_sp_id",
+        ("chosen_sp_id",),
+        False,
+        "(chosen_sp_id IS NOT NULL)",
+    ) in after["indexes"]
+    # Existing bookings stay the open broadcast: no backfill.
+    rows = _query(scratch_db, "SELECT chosen_sp_id FROM bookings")
+    assert rows and all(row["chosen_sp_id"] is None for row in rows)
+
+    # Only an SP can be chosen, and a chosen SP can't be hard-deleted.
+    _refused_by(
+        scratch_db,
+        f"UPDATE bookings SET chosen_sp_id = '{ids['consumer']}' WHERE id = '{ids['plain']}'",
+        "fk_bookings_chosen_sp_id",
+    )
+    engine = create_engine(scratch_db)
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                text("UPDATE bookings SET chosen_sp_id = :sp WHERE id = :b"),
+                {"sp": ids["sp"], "b": ids["plain"]},
+            )
+    finally:
+        engine.dispose()
+    _refused_by(
+        scratch_db,
+        f"DELETE FROM provider_profiles WHERE user_id = '{ids['sp']}'",
+        "fk_bookings_chosen_sp_id",
+    )
+    assert _matviews(scratch_db) == views_before
+
+    # Down with a chosen SP still set: the column just goes.
+    _alembic(scratch_db, "downgrade", BEFORE_SVC_479)
+    assert _shape(scratch_db, "bookings") == before
+    assert _matviews(scratch_db) == views_before
+
+
+# --- SVC-480: sp_service_pricing per service variant ------------------------------
+
+
+SVC_480 = "77ae2d00d567"
+BEFORE_SVC_480 = SVC_479
+
+_SVC_480_SERVICES = {
+    # key: (base_price, duration, [(variant key, sort_order, is_active)])
+    "svc": ("2499.00", 60, [("v1", 0, True), ("v2", 1, True)]),
+    "other_svc": ("499.00", 60, [("other_v", 0, True)]),
+    "inactive_only": ("799.00", 60, [("off_v", 0, False)]),
+    "bare_whole": ("499.00", 45, []),
+    "bare_odd": ("499.99", 30, []),
+}
+
+
+def _seed_svc_480_catalog(url: URL) -> dict:
+    """An SP and five services: two with active variants, one whose only variant
+    is off, and two with no variant row at all (admin-created ones)."""
+    ids = {"sp": uuid.uuid4(), "cat": uuid.uuid4()}
+    engine = create_engine(url)
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO users (id, phone, role, is_active) "
+                    "VALUES (:id, :phone, 'PROVIDER', true)"
+                ),
+                {"id": ids["sp"], "phone": f"+9{ids['sp'].int % 10**11:011d}"},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO provider_profiles (id, user_id, service_area_radius_km, "
+                    "avg_rating, total_completed_jobs, kyc_status, is_online) "
+                    "VALUES (:id, :user_id, 10, 4.5, 7, 'VERIFIED', true)"
+                ),
+                {"id": uuid.uuid4(), "user_id": ids["sp"]},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO categories (id, name, slug, is_active, sort_order) "
+                    "VALUES (:id, 'SVC-480 cat', 'svc-480-cat', true, 1)"
+                ),
+                {"id": ids["cat"]},
+            )
+            for key, (price, duration, variants) in _SVC_480_SERVICES.items():
+                ids[key] = uuid.uuid4()
+                conn.execute(
+                    text(
+                        "INSERT INTO services (id, category_id, name, base_price, "
+                        "duration_minutes, is_active) "
+                        "VALUES (:id, :cat, :name, :price, :duration, true)"
+                    ),
+                    {
+                        "id": ids[key],
+                        "cat": ids["cat"],
+                        "name": key,
+                        "price": Decimal(price),
+                        "duration": duration,
+                    },
+                )
+                for v_key, order, active in variants:
+                    ids[v_key] = uuid.uuid4()
+                    conn.execute(
+                        text(
+                            "INSERT INTO service_variants (id, service_id, label, base_price, "
+                            "provider_payout, platform_commission, sort_order, is_active) "
+                            "VALUES (:id, :svc, :label, :price, :price * 0.7, :price * 0.3, "
+                            ":order, :active)"
+                        ),
+                        {
+                            "id": ids[v_key],
+                            "svc": ids[key],
+                            "label": v_key,
+                            "price": Decimal(price),
+                            "order": order,
+                            "active": active,
+                        },
+                    )
+    finally:
+        engine.dispose()
+    return ids
+
+
+def _price_sql(sp, service, variant=None) -> str:
+    """A price row. Without a variant it names no variant column, so it also
+    works before SVC-480."""
+    if variant is None:
+        return (
+            "INSERT INTO sp_service_pricing (id, sp_id, service_id, price_amount, price_unit) "
+            f"VALUES ('{uuid.uuid4()}', '{sp}', '{service}', 2299, 'PER_VISIT')"
+        )
+    return (
+        "INSERT INTO sp_service_pricing (id, sp_id, service_id, service_variant_id, "
+        f"price_amount, price_unit) VALUES ('{uuid.uuid4()}', '{sp}', '{service}', "
+        f"'{variant}', 2299, 'PER_VISIT')"
+    )
+
+
+def _insert_price(url: URL, sp, service, variant=None) -> None:
+    engine = create_engine(url)
+    try:
+        with engine.begin() as conn:
+            conn.execute(text(_price_sql(sp, service, variant)))
+    finally:
+        engine.dispose()
+
+
+def _variants_of(url: URL, service_id) -> list[dict]:
+    return [
+        dict(row)
+        for row in _query(
+            url,
+            "SELECT id, label, subcategory, base_price, platform_commission, provider_payout, "
+            "gst_percent, duration_minutes, sort_order, is_active FROM service_variants "
+            f"WHERE service_id = '{service_id}' ORDER BY sort_order, id",
+        )
+    ]
+
+
+def test_svc_480_prices_per_variant_and_round_trips(scratch_db):
+    from app.config import get_settings
+    from app.utils.money import to_decimal
+
+    _alembic(scratch_db, "upgrade", BEFORE_SVC_480)
+    ids = _seed_svc_480_catalog(scratch_db)
+    tables = ("sp_service_pricing", "service_variants")
+    before = {t: _shape(scratch_db, t) for t in tables}
+    variants_before = {
+        key: _variants_of(scratch_db, ids[key]) for key in ("svc", "other_svc", "inactive_only")
+    }
+    # SVC-408 rows, one per (SP, service): each gets its service's first variant.
+    for key in ("svc", "other_svc", "inactive_only"):
+        _insert_price(scratch_db, ids["sp"], ids[key])
+    views_before = _matviews(scratch_db)
+
+    _alembic(scratch_db, "upgrade", SVC_480)
+
+    # A Standard variant for the two services with none, split like
+    # create_booking's legacy branch at this deployment's percent.
+    rate = to_decimal(get_settings().PLATFORM_COMMISSION_PERCENT) / 100
+    for key in ("bare_whole", "bare_odd"):
+        price, duration, _ = _SVC_480_SERVICES[key]
+        price = Decimal(price)
+        commission = to_decimal(price * rate)
+        [standard] = _variants_of(scratch_db, ids[key])
+        assert {k: v for k, v in standard.items() if k != "id"} == {
+            "label": "Standard",
+            "subcategory": None,
+            "base_price": price,
+            "platform_commission": commission,
+            "provider_payout": price - commission,
+            "gst_percent": Decimal("0.00"),
+            "duration_minutes": duration,
+            "sort_order": 0,
+            "is_active": True,
+        }, key
+    # 499.99 × 20% = 99.998: rounded half up to 100.00, as to_decimal does.
+    if rate == Decimal("0.2"):
+        assert _variants_of(scratch_db, ids["bare_odd"])[0]["platform_commission"] == Decimal(
+            "100.00"
+        )
+    # Services with a variant row, even an inactive one, are untouched.
+    for key, rows in variants_before.items():
+        assert _variants_of(scratch_db, ids[key]) == rows, key
+
+    pricing = _shape(scratch_db, "sp_service_pricing")
+    assert set(pricing["columns"]) - set(before["sp_service_pricing"]["columns"]) == {
+        ("service_variant_id", "UUID", False)
+    }
+    assert (
+        "fk_sp_service_pricing_variant",
+        ("service_variant_id", "service_id"),
+        "service_variants",
+        ("id", "service_id"),
+        "RESTRICT",
+    ) in pricing["foreign_keys"]
+    assert pricing["unique_constraints"] == [
+        ("uq_sp_service_pricing_sp_variant", ("sp_id", "service_variant_id"))
+    ]
+    assert set(pricing["indexes"]) - set(before["sp_service_pricing"]["indexes"]) == {
+        (
+            "ix_sp_service_pricing_variant_active",
+            ("service_variant_id", "is_active"),
+            False,
+            "None",
+        ),
+        # Postgres backs the new unique with an index of its own name.
+        (
+            "uq_sp_service_pricing_sp_variant",
+            ("sp_id", "service_variant_id"),
+            True,
+            "None",
+        ),
+    }
+    assert ("uq_service_variants_id_service_id", ("id", "service_id")) in _shape(
+        scratch_db, "service_variants"
+    )["unique_constraints"]
+    mapped = {
+        row["service_id"]: row["service_variant_id"]
+        for row in _query(
+            scratch_db, "SELECT service_id, service_variant_id FROM sp_service_pricing"
+        )
+    }
+    # First variant by sort_order; the only (inactive) one when nothing is on.
+    assert mapped == {
+        ids["svc"]: ids["v1"],
+        ids["other_svc"]: ids["other_v"],
+        ids["inactive_only"]: ids["off_v"],
+    }
+
+    # Every price names a variant, one per (SP, variant).
+    _refused_by(scratch_db, _price_sql(ids["sp"], ids["bare_whole"]), "service_variant_id")
+    _refused_by(
+        scratch_db,
+        _price_sql(ids["sp"], ids["svc"], ids["v1"]),
+        "uq_sp_service_pricing_sp_variant",
+    )
+    _insert_price(scratch_db, ids["sp"], ids["svc"], ids["v2"])  # another variant: fine
+    # Not another service's variant (one this SP hasn't priced), nor an unknown one.
+    foreign = _variants_of(scratch_db, ids["bare_whole"])[0]["id"]
+    _refused_by(
+        scratch_db,
+        _price_sql(ids["sp"], ids["svc"], foreign),
+        "fk_sp_service_pricing_variant",
+    )
+    _refused_by(
+        scratch_db,
+        _price_sql(ids["sp"], ids["svc"], uuid.uuid4()),
+        "fk_sp_service_pricing_variant",
+    )
+    # A priced variant can't be hard-deleted.
+    _refused_by(
+        scratch_db,
+        f"DELETE FROM service_variants WHERE id = '{ids['v1']}'",
+        "fk_sp_service_pricing_variant",
+    )
+    assert _matviews(scratch_db) == views_before
+
+    # Down: refused while an SP has more than one row for a service, and the
+    # schema is left at SVC-480.
+    result = _alembic_result(scratch_db, "downgrade", BEFORE_SVC_480)
+    assert result.returncode != 0
+    assert "SVC-480 downgrade refused: 1 (sp_id, service_id) pair(s)" in result.stderr
+    assert f"service_id={ids['svc']}" in result.stderr
+    [version] = _query(scratch_db, "SELECT version_num FROM alembic_version")
+    assert version["version_num"] == SVC_480
+    assert _shape(scratch_db, "sp_service_pricing") == pricing
+
+    # With one row per (SP, service) left, down restores the SVC-408 shape and
+    # keeps the Standard variants.
+    engine = create_engine(scratch_db)
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                text("DELETE FROM sp_service_pricing WHERE service_variant_id = :v"),
+                {"v": ids["v2"]},
+            )
+    finally:
+        engine.dispose()
+    standards = {key: _variants_of(scratch_db, ids[key]) for key in ("bare_whole", "bare_odd")}
+    _alembic(scratch_db, "downgrade", BEFORE_SVC_480)
+    assert {t: _shape(scratch_db, t) for t in tables} == before
+    assert {key: _variants_of(scratch_db, ids[key]) for key in standards} == standards
+    [count] = _query(scratch_db, "SELECT count(*) AS n FROM sp_service_pricing")
+    assert count["n"] == 3
+    _refused_by(
+        scratch_db,
+        _price_sql(ids["sp"], ids["svc"]),
+        "uq_sp_service_pricing_sp_service",
+    )
+    assert _matviews(scratch_db) == views_before
+
+    # Up again: the same shape, and no second Standard variant.
+    _alembic(scratch_db, "upgrade", SVC_480)
+    assert _shape(scratch_db, "sp_service_pricing") == pricing
+    assert {key: _variants_of(scratch_db, ids[key]) for key in standards} == standards
+
+
+def test_seed_wipe_clears_sp_prices_first(scratch_db):
+    """``seed_pricing_from_xlsx.py`` wipes the catalog; a price row (RESTRICT on
+    both its service and its variant) must not make that fail, nor (SVC-419) a
+    marketplace event pointing at the service, the variant and the SP."""
+    import asyncio
+
+    from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+
+    from scripts.seed_pricing_from_xlsx import wipe_services_and_variants
+
+    _alembic(scratch_db, "upgrade", SVC_480)
+    ids = _seed_svc_480_catalog(scratch_db)
+    _insert_price(scratch_db, ids["sp"], ids["svc"], ids["v1"])
+    _insert_price(scratch_db, ids["sp"], ids["other_svc"], ids["other_v"])
+    engine = create_engine(scratch_db)
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO provider_services (id, provider_id, service_id) "
+                    "VALUES (:id, :sp, :svc)"
+                ),
+                {"id": uuid.uuid4(), "sp": ids["sp"], "svc": ids["svc"]},
+            )
+    finally:
+        engine.dispose()
+    # Up to SVC-419 (the wipe deletes its events), then a price-set event.
+    _alembic(scratch_db, "upgrade", SVC_419)
+    _engine_run(
+        scratch_db,
+        "INSERT INTO marketplace_events "
+        "(id, event_id, name, user_id, sp_id, service_id, service_variant_id, payload) "
+        "VALUES (:id, :eid, 'sp.price_set', :sp, :sp, :svc, :v, "
+        """'{"old_price": null, "new_price": "2299.00", "out_of_bounds": false}')""",
+        {
+            "id": uuid.uuid4(),
+            "eid": uuid.uuid4(),
+            "sp": ids["sp"],
+            "svc": ids["svc"],
+            "v": ids["v1"],
+        },
+    )
+
+    async def wipe() -> None:
+        async_engine = create_async_engine(
+            scratch_db.set(drivername="postgresql+asyncpg").render_as_string(hide_password=False)
+        )
+        try:
+            async with AsyncSession(async_engine) as db:
+                await wipe_services_and_variants(db)
+                await db.commit()
+        finally:
+            await async_engine.dispose()
+
+    asyncio.run(wipe())
+
+    for table in (
+        "marketplace_events",
+        "sp_service_pricing",
+        "provider_services",
+        "service_variants",
+        "services",
+    ):
+        [count] = _query(scratch_db, f"SELECT count(*) AS n FROM {table}")
+        assert count["n"] == 0, table
+    # Categories and the SP stay.
+    [cat] = _query(scratch_db, f"SELECT count(*) AS n FROM categories WHERE id = '{ids['cat']}'")
+    [sps] = _query(scratch_db, "SELECT count(*) AS n FROM provider_profiles")
+    assert (cat["n"], sps["n"]) == (1, 1)
+
+
+# --- SVC-418: default SP price per variant (data migration) ------------------------
+
+
+SVC_418 = "471bb682ac1b"
+BEFORE_SVC_418 = SVC_480
+
+# key: (is_active, price_unit, [(variant key, base_price, is_active)])
+_SVC_418_SERVICES = {
+    "multi": (True, "PER_VISIT", [("m1", "2499.00", True), ("m2", "3999.00", True)]),
+    "multi_off_variant": (True, "PER_VISIT", [("m_off", "1999.00", False)]),
+    "per_item": (True, "PER_ITEM", [("u1", "149.50", True)]),
+    "off_service": (False, "PER_VISIT", [("o1", "999.00", True)]),
+    "unsubscribed": (True, "PER_VISIT", [("n1", "599.00", True)]),
+}
+# Who subscribes to what. sp_c subscribes to nothing.
+_SVC_418_SUBSCRIPTIONS = {
+    "sp_a": ("multi", "multi_off_variant", "per_item", "off_service"),
+    "sp_b": ("multi",),
+}
+
+
+def _engine_run(url: URL, sql: str, params: dict | None = None) -> None:
+    engine = create_engine(url)
+    try:
+        with engine.begin() as conn:
+            conn.execute(text(sql), params or {})
+    finally:
+        engine.dispose()
+
+
+def _seed_svc_418(url: URL) -> dict:
+    """Three SPs, a category and five services, at SVC-480. Of the subscriptions,
+    a default price is due for sp_a × (m1, m2, u1) and sp_b × (m1, m2): not for an
+    inactive variant, an inactive service, or a service nobody subscribes to."""
+    ids = {"cat": uuid.uuid4()}
+    engine = create_engine(url)
+    try:
+        with engine.begin() as conn:
+            for sp in ("sp_a", "sp_b", "sp_c"):
+                ids[sp] = uuid.uuid4()
+                conn.execute(
+                    text(
+                        "INSERT INTO users (id, phone, role, is_active) "
+                        "VALUES (:id, :phone, 'PROVIDER', true)"
+                    ),
+                    {"id": ids[sp], "phone": f"+9{ids[sp].int % 10**11:011d}"},
+                )
+                conn.execute(
+                    text(
+                        "INSERT INTO provider_profiles (id, user_id, service_area_radius_km, "
+                        "avg_rating, total_completed_jobs, kyc_status, is_online) "
+                        "VALUES (:id, :user_id, 10, 4.5, 7, 'VERIFIED', true)"
+                    ),
+                    {"id": uuid.uuid4(), "user_id": ids[sp]},
+                )
+            conn.execute(
+                text(
+                    "INSERT INTO categories (id, name, slug, is_active, sort_order) "
+                    "VALUES (:id, 'SVC-418 cat', 'svc-418-cat', true, 1)"
+                ),
+                {"id": ids["cat"]},
+            )
+            for key, (active, unit, variants) in _SVC_418_SERVICES.items():
+                ids[key] = uuid.uuid4()
+                conn.execute(
+                    text(
+                        "INSERT INTO services (id, category_id, name, base_price, "
+                        "duration_minutes, is_active, price_unit) "
+                        "VALUES (:id, :cat, :name, 100, 60, :active, :unit)"
+                    ),
+                    {
+                        "id": ids[key],
+                        "cat": ids["cat"],
+                        "name": key,
+                        "active": active,
+                        "unit": unit,
+                    },
+                )
+                for order, (v_key, price, v_active) in enumerate(variants):
+                    ids[v_key] = uuid.uuid4()
+                    conn.execute(
+                        text(
+                            "INSERT INTO service_variants (id, service_id, label, base_price, "
+                            "provider_payout, platform_commission, sort_order, is_active) "
+                            "VALUES (:id, :svc, :label, :price, :price * 0.8, :price * 0.2, "
+                            ":order, :active)"
+                        ),
+                        {
+                            "id": ids[v_key],
+                            "svc": ids[key],
+                            "label": v_key,
+                            "price": Decimal(price),
+                            "order": order,
+                            "active": v_active,
+                        },
+                    )
+            for sp, services in _SVC_418_SUBSCRIPTIONS.items():
+                for key in services:
+                    conn.execute(
+                        text(
+                            "INSERT INTO provider_services (id, provider_id, service_id) "
+                            "VALUES (:id, :sp, :svc)"
+                        ),
+                        {"id": uuid.uuid4(), "sp": ids[sp], "svc": ids[key]},
+                    )
+    finally:
+        engine.dispose()
+    return ids
+
+
+def _svc_418_id(sp, variant) -> uuid.UUID:
+    """The id the backfill derives for (sp, variant), computed independently."""
+    return uuid.UUID(hashlib.md5(f"svc-418:{sp}:{variant}".encode()).hexdigest())
+
+
+def _prices(url: URL) -> dict:
+    """``{(sp_id, variant_id): row}`` for every price row."""
+    return {
+        (row["sp_id"], row["service_variant_id"]): dict(row)
+        for row in _query(
+            url,
+            "SELECT id, sp_id, service_id, service_variant_id, price_amount, price_unit, "
+            "is_active, created_at, updated_at FROM sp_service_pricing",
+        )
+    }
+
+
+def _dry_run(url: URL) -> dict:
+    from scripts.dry_run_default_sp_prices import collect
+
+    return collect(url.render_as_string(hide_password=False))
+
+
+def _sp_price_row(url: URL, sp, service, variant, price: str) -> uuid.UUID:
+    """A price the SP set itself: a random id, like the app's."""
+    row_id = uuid.uuid4()
+    _engine_run(
+        url,
+        "INSERT INTO sp_service_pricing (id, sp_id, service_id, service_variant_id, "
+        "price_amount, price_unit) VALUES (:id, :sp, :svc, :v, :price, 'PER_VISIT')",
+        {"id": row_id, "sp": sp, "svc": service, "v": variant, "price": Decimal(price)},
+    )
+    return row_id
+
+
+def test_svc_418_backfills_one_price_per_active_variant_and_is_idempotent(scratch_db):
+    from app.seed_data.svc_418_default_prices import backfill_default_prices
+
+    _alembic(scratch_db, "upgrade", BEFORE_SVC_418)
+    ids = _seed_svc_418(scratch_db)
+    # sp_b already priced m1 itself, below the platform price.
+    own_id = _sp_price_row(scratch_db, ids["sp_b"], ids["multi"], ids["m1"], "2299.00")
+    own_before = _prices(scratch_db)
+    shape_before = _shape(scratch_db, "sp_service_pricing")
+    views_before = _matviews(scratch_db)
+
+    counts = _dry_run(scratch_db)
+    assert counts == {
+        "subscriptions": 5,
+        "active_subscriptions": 4,  # not sp_a's off_service
+        "sps": 2,
+        "candidates": 5,  # sp_a × m1, m2, u1; sp_b × m1, m2
+        "already_present": 1,
+        "to_insert": 4,
+    }
+    # The dry run wrote nothing.
+    assert _prices(scratch_db) == own_before
+
+    _alembic(scratch_db, "upgrade", SVC_418)
+
+    prices = _prices(scratch_db)
+    expected = {
+        ("sp_a", "multi", "m1", "2499.00", "PER_VISIT"),
+        ("sp_a", "multi", "m2", "3999.00", "PER_VISIT"),
+        ("sp_a", "per_item", "u1", "149.50", "PER_ITEM"),
+        ("sp_b", "multi", "m2", "3999.00", "PER_VISIT"),
+    }
+    new = {key: row for key, row in prices.items() if key not in own_before}
+    assert len(new) == counts["to_insert"]
+    assert set(new) == {(ids[sp], ids[v]) for sp, _, v, _, _ in expected}
+    for sp, service, variant, price, unit in expected:
+        row = new[(ids[sp], ids[variant])]
+        assert row["id"] == _svc_418_id(ids[sp], ids[variant])
+        assert row["service_id"] == ids[service]
+        assert (row["price_amount"], row["price_unit"], row["is_active"]) == (
+            Decimal(price),
+            unit,
+            True,
+        )
+        assert row["created_at"] == row["updated_at"]
+    # sp_b's own price is untouched, at its own id and amount.
+    assert prices[(ids["sp_b"], ids["m1"])] == own_before[(ids["sp_b"], ids["m1"])]
+    assert prices[(ids["sp_b"], ids["m1"])]["id"] == own_id
+    # No row for the inactive variant, the inactive service, nor the unsubscribed one.
+    priced_variants = {variant for _, variant in prices}
+    assert not priced_variants & {ids["m_off"], ids["o1"], ids["n1"]}
+    assert not any(sp == ids["sp_c"] for sp, _ in prices)
+    # A data migration: the table and the analytics views are unchanged.
+    assert _shape(scratch_db, "sp_service_pricing") == shape_before
+    assert _matviews(scratch_db) == views_before
+
+    # Nothing left to do, and running the insert again adds nothing.
+    assert _dry_run(scratch_db)["to_insert"] == 0
+    engine = create_engine(scratch_db)
+    try:
+        with engine.begin() as conn:
+            assert backfill_default_prices(conn) == 0
+    finally:
+        engine.dispose()
+    assert _prices(scratch_db) == prices
+
+
+def test_svc_418_downgrade_removes_only_its_unedited_rows(scratch_db):
+    _alembic(scratch_db, "upgrade", BEFORE_SVC_418)
+    ids = _seed_svc_418(scratch_db)
+    own_id = _sp_price_row(scratch_db, ids["sp_b"], ids["multi"], ids["m1"], "2299.00")
+    _alembic(scratch_db, "upgrade", SVC_418)
+    backfilled = _prices(scratch_db)
+
+    # sp_a edits its m1 default the way SVC-412's PATCH will: a later updated_at.
+    _engine_run(
+        scratch_db,
+        "UPDATE sp_service_pricing SET price_amount = 2799, updated_at = now() "
+        "WHERE sp_id = :sp AND service_variant_id = :v",
+        {"sp": ids["sp_a"], "v": ids["m1"]},
+    )
+    # After the upgrade, a new variant appears and sp_a prices it itself.
+    ids["m3"] = uuid.uuid4()
+    _engine_run(
+        scratch_db,
+        "INSERT INTO service_variants (id, service_id, label, base_price, provider_payout, "
+        "platform_commission, sort_order, is_active) "
+        "VALUES (:id, :svc, 'm3', 4999, 3999.20, 999.80, 2, true)",
+        {"id": ids["m3"], "svc": ids["multi"]},
+    )
+    later_id = _sp_price_row(scratch_db, ids["sp_a"], ids["multi"], ids["m3"], "4499.00")
+    keep = {
+        (ids["sp_a"], ids["m1"]),  # backfilled, then edited
+        (ids["sp_a"], ids["m3"]),  # created after the upgrade
+        (ids["sp_b"], ids["m1"]),  # there before the upgrade
+    }
+    kept_before = {key: row for key, row in _prices(scratch_db).items() if key in keep}
+    assert len(kept_before) == 3
+
+    _alembic(scratch_db, "downgrade", BEFORE_SVC_418)
+
+    assert _prices(scratch_db) == kept_before
+    edited = kept_before[(ids["sp_a"], ids["m1"])]
+    assert edited["id"] == _svc_418_id(ids["sp_a"], ids["m1"])  # still the derived id
+    assert edited["price_amount"] == Decimal("2799.00")
+    assert edited["updated_at"] > edited["created_at"]
+    assert kept_before[(ids["sp_a"], ids["m3"])]["id"] == later_id
+    assert kept_before[(ids["sp_b"], ids["m1"])]["id"] == own_id
+
+    # Up again: the unedited defaults come back. The edited row, which conflicts
+    # on both its id and (sp_id, service_variant_id), is skipped without error.
+    _alembic(scratch_db, "upgrade", SVC_418)
+    again = _prices(scratch_db)
+    assert again[(ids["sp_a"], ids["m1"])] == edited
+    # sp_b subscribes to "multi" too, so a re-run also defaults the m3 that was
+    # added in between; sp_a's own m3 price is kept.
+    assert set(again) == set(backfilled) | {(ids["sp_a"], ids["m3"]), (ids["sp_b"], ids["m3"])}
+    assert again[(ids["sp_a"], ids["m3"])] == kept_before[(ids["sp_a"], ids["m3"])]
+    sp_b_m3 = again[(ids["sp_b"], ids["m3"])]
+    assert (sp_b_m3["id"], sp_b_m3["price_amount"]) == (
+        _svc_418_id(ids["sp_b"], ids["m3"]),
+        Decimal("4999.00"),
+    )
+    stamps = ("created_at", "updated_at")
+    for key in set(backfilled) - keep:
+        restored = {k: v for k, v in again[key].items() if k not in stamps}
+        original = {k: v for k, v in backfilled[key].items() if k not in stamps}
+        assert restored == original
+
+
+# --- SVC-414: start the new-SP boost for already-approved SPs (data migration) ------
+
+
+SVC_414 = "ac2f13dad2a1"
+BEFORE_SVC_414 = SVC_418
+
+_T_REVIEWED = "2026-11-10 09:30:00+00"
+_T_BOOSTED = "2026-10-01 08:00:00+00"
+
+# key: (kyc_status, kyc_reviewed_at, total_completed_jobs, boost_eligible_at, boost count)
+_SVC_414_SPS = {
+    "approved": ("VERIFIED", _T_REVIEWED, 4, None, 0),
+    "no_review_time": ("VERIFIED", None, 2, None, 0),
+    "pending": ("PENDING", None, 0, None, 0),
+    "submitted": ("SUBMITTED", None, 0, None, 0),
+    "rejected": ("REJECTED", _T_REVIEWED, 0, None, 0),
+    "already_boosted": ("VERIFIED", _T_REVIEWED, 9, _T_BOOSTED, 2),
+}
+
+
+def _seed_svc_414(url: URL) -> dict:
+    ids = {}
+    for key, (kyc, reviewed, total, boosted, count) in _SVC_414_SPS.items():
+        ids[key] = uuid.uuid4()
+        _engine_run(
+            url,
+            "INSERT INTO users (id, phone, role, is_active) VALUES (:id, :phone, 'PROVIDER', true)",
+            {"id": ids[key], "phone": f"+9{ids[key].int % 10**11:011d}"},
+        )
+        _engine_run(
+            url,
+            "INSERT INTO provider_profiles (id, user_id, service_area_radius_km, avg_rating, "
+            "total_completed_jobs, kyc_status, kyc_reviewed_at, is_online, boost_eligible_at, "
+            "boost_completed_jobs_count) "
+            "VALUES (:id, :user_id, 10, 4.5, :total, :kyc, :reviewed, true, :boosted, :count)",
+            {
+                "id": uuid.uuid4(),
+                "user_id": ids[key],
+                "total": total,
+                "kyc": kyc,
+                "reviewed": reviewed,
+                "boosted": boosted,
+                "count": count,
+            },
+        )
+    return ids
+
+
+def _boost_state(url: URL, ids: dict) -> dict:
+    by_user = {
+        row["user_id"]: dict(row)
+        for row in _query(
+            url,
+            "SELECT user_id, kyc_status, kyc_reviewed_at, total_completed_jobs, "
+            "boost_eligible_at, boost_completed_jobs_count FROM provider_profiles",
+        )
+    }
+    return {key: by_user[user_id] for key, user_id in ids.items()}
+
+
+def test_svc_414_backfills_verified_sps_only_and_is_idempotent(scratch_db):
+    _alembic(scratch_db, "upgrade", BEFORE_SVC_414)
+    ids = _seed_svc_414(scratch_db)
+    before = _boost_state(scratch_db, ids)
+    shape_before = _shape(scratch_db, "provider_profiles")
+
+    result = _alembic_result(scratch_db, "upgrade", SVC_414)
+
+    assert result.returncode == 0, result.stderr
+    assert "1 VERIFIED SPs started at kyc_reviewed_at, 1 skipped" in result.stderr
+    after = _boost_state(scratch_db, ids)
+    approved = after["approved"]
+    # Started at its approval time, counting the jobs it has already done.
+    assert approved["boost_eligible_at"] == approved["kyc_reviewed_at"]
+    assert approved["boost_completed_jobs_count"] == 4
+    assert {k: v for k, v in approved.items() if not k.startswith("boost_")} == {
+        k: v for k, v in before["approved"].items() if not k.startswith("boost_")
+    }
+    # No approval time to start from, not VERIFIED, or already started: untouched.
+    for key in ("no_review_time", "pending", "submitted", "rejected", "already_boosted"):
+        assert after[key] == before[key], key
+    assert after["already_boosted"]["boost_completed_jobs_count"] == 2
+    # A data migration: the table is unchanged.
+    assert _shape(scratch_db, "provider_profiles") == shape_before
+
+    # The downgrade leaves the rows as they are, and a second upgrade starts nothing.
+    _alembic(scratch_db, "downgrade", BEFORE_SVC_414)
+    assert _boost_state(scratch_db, ids) == after
+    again = _alembic_result(scratch_db, "upgrade", SVC_414)
+    assert again.returncode == 0, again.stderr
+    assert "0 VERIFIED SPs started at kyc_reviewed_at, 1 skipped" in again.stderr
+    assert _boost_state(scratch_db, ids) == after
+
+
+# --- SVC-410: commission_gst on bookings and booking_items ------------------------
+
+
+SVC_410 = "417438a429b2"
+BEFORE_SVC_410 = SVC_414
+
+
+def _commission_gst_columns(url: URL) -> dict:
+    return {
+        row["table_name"]: dict(row)
+        for row in _query(
+            url,
+            "SELECT table_name, data_type, numeric_precision, numeric_scale, is_nullable, "
+            "column_default FROM information_schema.columns "
+            "WHERE column_name = 'commission_gst' AND table_schema = 'public'",
+        )
+    }
+
+
+def _seed_booking_item(url: URL, booking_id: uuid.UUID) -> uuid.UUID:
+    """One item on ``booking_id``, at the pre-SVC-410 schema."""
+    cat, svc, item = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    engine = create_engine(url)
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO categories (id, name, slug, is_active, sort_order) "
+                    "VALUES (:id, 'SVC-410 cat', 'svc-410-cat', true, 1)"
+                ),
+                {"id": cat},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO services (id, category_id, name, base_price, "
+                    "duration_minutes, is_active) VALUES (:id, :cat, 'svc', 499, 60, true)"
+                ),
+                {"id": svc, "cat": cat},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO booking_items (id, booking_id, service_id, quantity, "
+                    "unit_price, total_price, platform_commission, provider_payout) "
+                    "VALUES (:id, :booking, :svc, 1, 499, 499, 99.80, 399.20)"
+                ),
+                {"id": item, "booking": booking_id, "svc": svc},
+            )
+    finally:
+        engine.dispose()
+    return item
+
+
+def test_svc_410_adds_commission_gst_default_0_and_round_trips(scratch_db):
+    _alembic(scratch_db, "upgrade", BEFORE_SVC_408)
+    ids = _seed_before_svc_408(scratch_db)
+    _alembic(scratch_db, "upgrade", BEFORE_SVC_410)
+    _seed_booking_item(scratch_db, ids["plain"])
+    before = {t: _shape(scratch_db, t) for t in ("bookings", "booking_items")}
+    money_before = _query(
+        scratch_db, "SELECT id, service_amount, platform_commission, provider_payout FROM bookings"
+    )
+    views_before = _matviews(scratch_db)
+    assert _commission_gst_columns(scratch_db) == {}
+
+    _alembic(scratch_db, "upgrade", SVC_410)
+
+    columns = _commission_gst_columns(scratch_db)
+    assert set(columns) == {"bookings", "booking_items"}
+    for table, column in columns.items():
+        assert (
+            column["data_type"],
+            column["numeric_precision"],
+            column["numeric_scale"],
+            column["is_nullable"],
+        ) == ("numeric", 12, 2, "NO"), table
+        assert column["column_default"] == "0", table
+    # Existing rows read 0: no GST was charged on them. Nothing else moves.
+    for table in ("bookings", "booking_items"):
+        rows = _query(scratch_db, f"SELECT commission_gst FROM {table}")
+        assert rows and all(row["commission_gst"] == Decimal("0.00") for row in rows), table
+    assert (
+        _query(
+            scratch_db,
+            "SELECT id, service_amount, platform_commission, provider_payout FROM bookings",
+        )
+        == money_before
+    )
+    assert _matviews(scratch_db) == views_before
+
+    # Down with GST stored: both columns just go.
+    engine = create_engine(scratch_db)
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                text("UPDATE bookings SET commission_gst = 17.96 WHERE id = :b"),
+                {"b": ids["plain"]},
+            )
+    finally:
+        engine.dispose()
+    _alembic(scratch_db, "downgrade", BEFORE_SVC_410)
+    assert {t: _shape(scratch_db, t) for t in ("bookings", "booking_items")} == before
+    assert _commission_gst_columns(scratch_db) == {}
+    assert _matviews(scratch_db) == views_before
+
+
+# --- SVC-413: switch off the prices of every inactive user (data migration) -------
+
+
+SVC_413 = "3bf2aa2a9884"
+BEFORE_SVC_413 = SVC_410
+
+
+def test_svc_413_switches_off_inactive_users_prices_in_one_upgrade_with_svc_418(scratch_db):
+    """SVC-418 and SVC-413 in one ``upgrade``, as on a deploy that carries both:
+    one transaction, so this also proves ``clock_timestamp()`` leaves the rows it
+    touches with ``updated_at > created_at`` and SVC-418's downgrade keeps them."""
+    _alembic(scratch_db, "upgrade", BEFORE_SVC_418)
+    ids = _seed_svc_418(scratch_db)
+    # sp_a has left. Its own m1 price is on; sp_c (left too) has one already off.
+    _engine_run(
+        scratch_db,
+        "UPDATE users SET is_active = false WHERE id IN (:a, :c)",
+        {
+            "a": ids["sp_a"],
+            "c": ids["sp_c"],
+        },
+    )
+    own_id = _sp_price_row(scratch_db, ids["sp_a"], ids["multi"], ids["m1"], "2299.00")
+    off_id = _sp_price_row(scratch_db, ids["sp_c"], ids["multi"], ids["m2"], "3500.00")
+    _engine_run(
+        scratch_db,
+        "UPDATE sp_service_pricing SET is_active = false WHERE id = :id",
+        {"id": off_id},
+    )
+    shape_before = _shape(scratch_db, "sp_service_pricing")
+
+    result = _alembic_result(scratch_db, "upgrade", SVC_413)
+
+    assert result.returncode == 0, result.stderr
+    # sp_a: its own m1, and SVC-418's m2 and u1.
+    assert "SVC-413: switched off 3 prices of inactive users" in result.stderr
+    after = _prices(scratch_db)
+    sp_a = {key: row for key, row in after.items() if key[0] == ids["sp_a"]}
+    assert set(sp_a) == {(ids["sp_a"], ids[v]) for v in ("m1", "m2", "u1")}
+    for row in sp_a.values():
+        assert row["is_active"] is False
+        assert row["updated_at"] > row["created_at"]
+    assert after[(ids["sp_a"], ids["m1"])]["price_amount"] == Decimal("2299.00")
+    # An active user's prices (SVC-418's) are untouched.
+    sp_b = {key: row for key, row in after.items() if key[0] == ids["sp_b"]}
+    assert set(sp_b) == {(ids["sp_b"], ids["m1"]), (ids["sp_b"], ids["m2"])}
+    for row in sp_b.values():
+        assert row["is_active"] is True
+        assert row["updated_at"] == row["created_at"]
+    # A row already off stays exactly as it was.
+    off_row = after[(ids["sp_c"], ids["m2"])]
+    assert (off_row["id"], off_row["is_active"]) == (off_id, False)
+    assert off_row["updated_at"] == off_row["created_at"]
+    assert _shape(scratch_db, "sp_service_pricing") == shape_before
+
+    # The downgrade changes nothing, and a second upgrade switches nothing off.
+    _alembic(scratch_db, "downgrade", BEFORE_SVC_413)
+    assert _prices(scratch_db) == after
+    again = _alembic_result(scratch_db, "upgrade", SVC_413)
+    assert again.returncode == 0, again.stderr
+    assert "SVC-413: switched off 0 prices of inactive users" in again.stderr
+    assert _prices(scratch_db) == after
+
+    # SVC-418's downgrade keeps the rows SVC-413 touched and removes sp_b's.
+    _alembic(scratch_db, "downgrade", BEFORE_SVC_418)
+    kept = _prices(scratch_db)
+    assert set(kept) == set(sp_a) | {(ids["sp_c"], ids["m2"])}
+    assert kept[(ids["sp_a"], ids["m1"])]["id"] == own_id
+
+
+# --- SVC-419: marketplace_events -------------------------------------------------
+
+
+SVC_419 = "c4e19a7d2b60"
+BEFORE_SVC_419 = SVC_413
+
+
+def test_svc_419_creates_marketplace_events_and_downgrade_drops_it(scratch_db):
+    _alembic(scratch_db, "upgrade", BEFORE_SVC_419)
+    referenced = ("users", "bookings", "services", "service_variants")
+    before = {t: _shape(scratch_db, t) for t in referenced}
+
+    _alembic(scratch_db, "upgrade", SVC_419)
+    shape = _shape(scratch_db, "marketplace_events")
+    assert {n: (t, nl) for n, t, nl in shape["columns"]} == {
+        "id": ("UUID", False),
+        "event_id": ("UUID", False),
+        "name": ("VARCHAR(64)", False),
+        "occurred_at": ("TIMESTAMP", True),
+        "created_at": ("TIMESTAMP", False),
+        "user_id": ("UUID", True),
+        "sp_id": ("UUID", True),
+        "booking_id": ("UUID", True),
+        "service_id": ("UUID", True),
+        "service_variant_id": ("UUID", True),
+        "payload": ("JSONB", False),
+    }
+    assert shape["primary_key"] == ["id"]
+    # Plain FKs, no cascade, as on the other log tables.
+    assert {(cols, table, ondelete) for _, cols, table, _, ondelete in shape["foreign_keys"]} == {
+        (("user_id",), "users", None),
+        (("sp_id",), "users", None),
+        (("booking_id",), "bookings", None),
+        (("service_id",), "services", None),
+        (("service_variant_id",), "service_variants", None),
+    }
+    assert shape["unique_constraints"] == [("uq_marketplace_events_event_id", ("event_id",))]
+    indexes = {name: (cols, unique) for name, cols, unique, _ in shape["indexes"]}
+    assert indexes["ix_marketplace_events_name_created_at"] == (("name", "created_at"), False)
+    assert indexes["ix_marketplace_events_service_id"] == (("service_id",), False)
+    [defaults] = _query(
+        scratch_db,
+        "SELECT "
+        "(SELECT column_default FROM information_schema.columns WHERE table_name = "
+        "'marketplace_events' AND column_name = 'payload') AS payload, "
+        "(SELECT column_default FROM information_schema.columns WHERE table_name = "
+        "'marketplace_events' AND column_name = 'created_at') AS created_at",
+    )
+    assert defaults["payload"] == "'{}'::jsonb"
+    assert defaults["created_at"] == "now()"
+    # Nothing it points at changed.
+    assert {t: _shape(scratch_db, t) for t in referenced} == before
+
+    _alembic(scratch_db, "downgrade", BEFORE_SVC_419)
+    assert (
+        _query(
+            scratch_db,
+            "SELECT 1 FROM information_schema.tables WHERE table_name = 'marketplace_events'",
+        )
+        == []
+    )
+    assert {t: _shape(scratch_db, t) for t in referenced} == before
+
+
+SVC_484 = "d562ae3ff172"
+BEFORE_SVC_484 = SVC_419
+
+
+def test_svc_484_creates_service_alerts_and_online_since_and_downgrade_drops_both(scratch_db):
+    _alembic(scratch_db, "upgrade", BEFORE_SVC_484)
+    referenced = ("users", "services")
+    before = {t: _shape(scratch_db, t) for t in referenced}
+    profiles_before = _shape(scratch_db, "provider_profiles")
+
+    _alembic(scratch_db, "upgrade", SVC_484)
+    shape = _shape(scratch_db, "service_alerts")
+    assert {n: (t, nl) for n, t, nl in shape["columns"]} == {
+        "id": ("UUID", False),
+        "user_id": ("UUID", False),
+        "service_id": ("UUID", False),
+        "location": ("geography(POINT,4326)", False),
+        "kind": ("VARCHAR(20)", False),
+        "created_at": ("TIMESTAMP", False),
+        "expires_at": ("TIMESTAMP", False),
+        "notified_at": ("TIMESTAMP", True),
+        "cancelled_at": ("TIMESTAMP", True),
+    }
+    assert shape["primary_key"] == ["id"]
+    assert {(cols, table, ondelete) for _, cols, table, _, ondelete in shape["foreign_keys"]} == {
+        (("user_id",), "users", None),
+        (("service_id",), "services", None),
+    }
+    indexes = {name: (cols, unique, where) for name, cols, unique, where in shape["indexes"]}
+    open_where = "((notified_at IS NULL) AND (cancelled_at IS NULL))"
+    assert indexes["uq_service_alerts_open_user_service"] == (
+        ("user_id", "service_id"),
+        True,
+        open_where,
+    )
+    assert indexes["ix_service_alerts_open_expires_at"] == (("expires_at",), False, open_where)
+    [check] = _query(
+        scratch_db,
+        "SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint "
+        "WHERE conname = 'ck_service_alerts_kind'",
+    )
+    assert "'coming_soon'" in check["def"] and "'no_pros_online'" in check["def"]
+    profiles = _shape(scratch_db, "provider_profiles")
+    assert set(profiles["columns"]) - set(profiles_before["columns"]) == {
+        ("online_since", "TIMESTAMP", True)
+    }
+    assert {t: _shape(scratch_db, t) for t in referenced} == before
+
+    _alembic(scratch_db, "downgrade", BEFORE_SVC_484)
+    assert (
+        _query(
+            scratch_db,
+            "SELECT 1 FROM information_schema.tables WHERE table_name = 'service_alerts'",
+        )
+        == []
+    )
+    assert _shape(scratch_db, "provider_profiles") == profiles_before
+    assert {t: _shape(scratch_db, t) for t in referenced} == before
+
+
 # SVC-436: service_requests + sp_request_bans. Pinned like the others.
 SVC_436 = "6d50518b92ec"
-BEFORE_SVC_436 = SVC_433
+BEFORE_SVC_436 = "0e045a45bba2"  # SVC-486, main's head when the SVC-435 epic synced
 
 
 def _check_values(url: URL, table: str) -> dict[str, set[str]]:

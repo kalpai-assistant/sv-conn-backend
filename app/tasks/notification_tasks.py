@@ -4,6 +4,7 @@ Uses a synchronous DB session (SyncSessionLocal) because Celery workers are not 
 """
 
 import logging
+import uuid
 
 from firebase_admin import messaging as _fcm_messaging
 
@@ -144,6 +145,19 @@ NOTIFICATION_TEMPLATES: dict[str, dict[str, str]] = {
             "Your full refund of {amount} has been started."
         ),
     },
+    # SVC-479: the SP the customer picked declined, gave the job back, or
+    # didn't answer in time, and the booking has ended. Consumer only, English.
+    # {sp} is the SP's business name (or their name). "body_refunded" is for a
+    # paid booking, which was refunded in full; it replaces no_taker_refunded,
+    # so the customer is told once.
+    "chosen_sp_unavailable": {
+        "title": "Pick another pro",
+        "body": "{sp} couldn't take your booking — pick another pro.",
+        "body_refunded": (
+            "{sp} couldn't take your booking — pick another pro. "
+            "Your full refund of {amount} has been started."
+        ),
+    },
     # SVC-431: support settled a dispute the customer raised. Consumer only,
     # English. {amount} is the dispute's refund, pre-formatted with the ₹ sign.
     "dispute_refunded": {
@@ -218,6 +232,41 @@ KYC_REJECTED_TEMPLATE: dict[str, str] = {
     "body": "Open the app to see why and submit them again.",
 }
 
+# SVC-487: ops added a variant to an active service; its SPs have no price for
+# it yet. The service name and label are the DB's, never translated. The title
+# has no placeholder because provider_push_copy formats the body only.
+VARIANT_ADDED_TEMPLATE: dict[str, str] = {
+    "title": "New option to price",
+    "body": '{service} now has "{label}". Set your price so customers can book it.',
+}
+
+# SVC-486: a commission change on an option the SP prices. Percents are plain
+# numbers ("20", "30.04") and the date reads "06 Dec 2026" in every language.
+# ``commission_change_today`` is a decrease that took effect at once.
+COMMISSION_CHANGE_TEMPLATES: dict[str, dict[str, str]] = {
+    "commission_change": {
+        "title": "Commission change notice",
+        "body": (
+            '{service} - "{label}": the platform commission changes from {old_pct}% '
+            "to {new_pct}% from {date}. This is your notice."
+        ),
+    },
+    "commission_change_today": {
+        "title": "Commission lowered",
+        "body": (
+            '{service} - "{label}": the platform commission is now {new_pct}% '
+            "(was {old_pct}%), from today."
+        ),
+    },
+    "commission_change_cancelled": {
+        "title": "Commission change cancelled",
+        "body": (
+            '{service} - "{label}": the change to {new_pct}% from {date} is cancelled. '
+            "Your commission stays at {old_pct}%."
+        ),
+    },
+}
+
 # SVC-374: the events whose push goes out in the recipient's language. They
 # are the provider/Pro ones only: customer copy is always English, so a Pro
 # booking a service for themselves reads "Booking Confirmed" in English
@@ -237,6 +286,8 @@ _PROVIDER_PUSH_ENGLISH: dict[str, dict[str, str]] = {
     **{f"payout.{status}": dict(t) for status, t in PAYOUT_NOTIFICATION_TEMPLATES.items()},
     "update_available": dict(UPDATE_AVAILABLE_TEMPLATE),
     "kyc_rejected": dict(KYC_REJECTED_TEMPLATE),
+    "variant_added": dict(VARIANT_ADDED_TEMPLATE),
+    **{key: dict(t) for key, t in COMMISSION_CHANGE_TEMPLATES.items()},
 }
 _PROVIDER_PUSH_ENGLISH["new_request"]["service_fallback"] = "A new service request"
 _PROVIDER_PUSH_ENGLISH["new_request"]["more_services"] = "{service} + {count} more"
@@ -302,6 +353,28 @@ PROVIDER_PUSH_TRANSLATIONS: dict[str, dict[str, dict[str, str]]] = {
             "title": "आपके दस्तावेज़ नामंज़ूर हो गए",
             "body": "कारण देखने और इन्हें फिर से जमा करने के लिए ऐप खोलें।",
         },
+        "variant_added": {
+            "title": "नए विकल्प का दाम तय करें",
+            "body": '{service} में अब "{label}" है। अपना दाम तय करें ताकि ग्राहक इसे बुक कर सकें।',
+        },
+        "commission_change": {
+            "title": "कमीशन बदलाव की सूचना",
+            "body": (
+                '{service} - "{label}": प्लेटफ़ॉर्म कमीशन {date} से {old_pct}% से बदलकर '
+                "{new_pct}% होगा। यह आपकी सूचना है।"
+            ),
+        },
+        "commission_change_today": {
+            "title": "कमीशन घटा",
+            "body": ('{service} - "{label}": प्लेटफ़ॉर्म कमीशन आज से {new_pct}% है ' "(पहले {old_pct}%)।"),
+        },
+        "commission_change_cancelled": {
+            "title": "कमीशन बदलाव रद्द",
+            "body": (
+                '{service} - "{label}": {date} से {new_pct}% का बदलाव रद्द हो गया है। '
+                "आपका कमीशन {old_pct}% ही रहेगा।"
+            ),
+        },
     },
     "mr": {
         "new_request": {
@@ -356,6 +429,30 @@ PROVIDER_PUSH_TRANSLATIONS: dict[str, dict[str, dict[str, str]]] = {
         "kyc_rejected": {
             "title": "तुमची कागदपत्रे नामंजूर झाली",
             "body": "कारण पाहण्यासाठी आणि ती पुन्हा सबमिट करण्यासाठी ॲप उघडा.",
+        },
+        "variant_added": {
+            "title": "नव्या पर्यायाचा दर ठरवा",
+            "body": '{service} मध्ये आता "{label}" आहे. ग्राहकांना बुक करता यावे म्हणून तुमचा दर ठरवा.',
+        },
+        "commission_change": {
+            "title": "कमिशन बदलाची सूचना",
+            "body": (
+                '{service} - "{label}": प्लॅटफॉर्म कमिशन {date} पासून {old_pct}% वरून '
+                "{new_pct}% होईल. ही तुमची सूचना आहे."
+            ),
+        },
+        "commission_change_today": {
+            "title": "कमिशन कमी झाले",
+            "body": (
+                '{service} - "{label}": प्लॅटफॉर्म कमिशन आजपासून {new_pct}% आहे ' "(आधी {old_pct}%)."
+            ),
+        },
+        "commission_change_cancelled": {
+            "title": "कमिशन बदल रद्द",
+            "body": (
+                '{service} - "{label}": {date} पासूनचा {new_pct}% चा बदल रद्द झाला आहे. '
+                "तुमचे कमिशन {old_pct}% च राहील."
+            ),
         },
     },
 }
@@ -568,6 +665,38 @@ def _assigned_pro_who_parts(db, booking) -> tuple | None:
     return (row.display_name, row.business_name, row.user_id == row.service_provider_id)
 
 
+def _chosen_sp_unavailable_body(db, booking, template) -> str:
+    """The ``chosen_sp_unavailable`` copy (SVC-479): the chosen SP's business
+    name, else their name, else "Your pro"; with the refund line when the
+    booking was refunded (a paid one, cancelled by the system)."""
+    from sqlalchemy import select as sync_select
+
+    from app.models.provider_profile import ProviderProfile
+    from app.models.user import User
+
+    name = None
+    if booking.chosen_sp_id is not None:
+        # provider_profiles' key is its own id; the SP is its user_id.
+        row = db.execute(
+            sync_select(ProviderProfile.business_name, User.name)
+            .join(User, User.id == ProviderProfile.user_id)
+            .where(ProviderProfile.user_id == booking.chosen_sp_id)
+        ).one_or_none()
+        if row is not None:
+            name = row.business_name or row.name
+    sp = _truncate(name.strip(), 40) if name and name.strip() else "Your pro"
+    if booking.status is BookingStatus.CANCELLED and booking.payment_status in (
+        PaymentStatus.PAID,
+        PaymentStatus.REFUND_PROCESSING,
+        PaymentStatus.REFUNDED,
+    ):
+        from app.utils.money import to_paise
+
+        amount = _format_rupees(to_paise(booking.service_amount - booking.discount_amount))
+        return template["body_refunded"].format(sp=sp, amount=amount)
+    return template["body"].format(sp=sp)
+
+
 def _team_pro_user(db, professional_id):
     """The user behind a team Pro, or None for no Pro or the Pro-for-self (SVC-348).
 
@@ -667,6 +796,10 @@ def _expire_unbroadcastable(db, booking, reason: str) -> None:
         booking.id,
         reason,
     )
+    # SVC-479: the customer picked this SP, so "nobody nearby" isn't the story,
+    # and the app can re-pick. After the commit, so the push names a real end.
+    if booking.chosen_sp_id is not None:
+        send_booking_notification.delay(booking_id=str(booking.id), event="chosen_sp_unavailable")
 
 
 def _log_no_providers(db, booking, service_ids, address) -> None:
@@ -709,6 +842,22 @@ def notify_reopened(booking_id) -> None:
     other booking push."""
     send_booking_notification.delay(booking_id=str(booking_id), event="reopened")
     send_booking_notification.delay(booking_id=str(booking_id), event="new_request")
+
+
+def notify_reopen_outcome(booking) -> None:
+    """What the three reopen routes (release, provider cancel, Pro decline) send
+    after ``BookingService.reopen``.
+
+    A booking back at REQUESTED is a reopen, told and re-broadcast as before
+    (``notify_reopened``). One with a chosen SP has ended there instead
+    (SVC-479); the service has already queued its ``chosen_sp_unavailable``
+    push, so there is no "reopened" push and nothing to broadcast. Only those
+    two are skipped; every other push of those routes is sent as before.
+    """
+    from app.models.booking import BookingStatus
+
+    if booking.status is BookingStatus.REQUESTED:
+        notify_reopened(booking.id)
 
 
 @celery_app.task(
@@ -956,6 +1105,9 @@ def send_booking_notification(
                     return provider_push_copy("pro_declined", lang, pro=pro_name)
 
                 recipients = [booking.provider]
+            elif event == "chosen_sp_unavailable":
+                body = _chosen_sp_unavailable_body(db, booking, template)
+                recipients = [booking.consumer]
             elif event in DISPUTE_PUSH_EVENTS:
                 from app.models.booking_dispute import BookingDispute
 
@@ -1264,6 +1416,109 @@ def send_kyc_rejected_notification(self, user_id: str):
 
     except Exception as exc:
         self.retry(exc=exc)
+
+
+# SVC-487: who is asked to price a new variant, besides offering the service
+# and having the provider role. Named stages of provider_matching, never
+# rewritten here (test_offer_and_broadcast_use_one_eligibility_definition).
+_VARIANT_ADDED_STAGES: tuple[str, ...] = ("kyc_verified", "account_active", "has_push_token")
+
+
+@celery_app.task(
+    bind=True,
+    # One retry, and only for the reads below: once a multicast has gone out,
+    # a retry would push the same SPs twice.
+    max_retries=1,
+    default_retry_delay=30,
+    name="app.tasks.notification_tasks.send_variant_added_notification",
+)
+def send_variant_added_notification(self, variant_id: str):
+    """Ask a service's SPs to price the variant ops just added (SVC-487).
+
+    Enqueued after ``AdminVariantService.create`` commits, only when the
+    service is active. Sends nothing if the variant or its service is gone or
+    switched off by the time this runs, since the pricing screen
+    (``GET /providers/me/pricing``) lists active ones only.
+
+    Recipients: every SP who offers the service (``provider_services``), with
+    KYC verified, an active account, the provider role and a push token. Prices
+    are per SP, so team Pros never get it; a Pro working for themselves is the
+    SP. ``provider_services`` is unique per (SP, service), so one row per SP.
+
+    One multicast per push language. The send loop never retries: a failed
+    language is logged and the rest still go. Dead tokens aren't cleared here.
+    """
+    from sqlalchemy import select
+
+    from app.database import SyncSessionLocal
+    from app.models.provider_profile import ProviderProfile
+    from app.models.provider_service import ProviderService
+    from app.models.service import Service
+    from app.models.service_variant import ServiceVariant
+    from app.models.user import User, UserRole
+    from app.services.provider_matching import stage_conditions, subscribed_to
+
+    summary = {"recipient_count": 0, "success_count": 0, "failure_count": 0}
+    try:
+        with SyncSessionLocal() as db:
+            variant = db.get(ServiceVariant, uuid.UUID(variant_id))
+            service = db.get(Service, variant.service_id) if variant else None
+            if not variant or not variant.is_active or not service or not service.is_active:
+                logger.info("variant_added_push_skipped variant_id=%s", variant_id)
+                return summary
+            service_id, service_name, label = str(service.id), service.name, variant.label
+            rows = db.execute(
+                select(User.fcm_token, User.preferred_language, User.phone)
+                .join(ProviderProfile, ProviderProfile.user_id == User.id)
+                .join(ProviderService, ProviderService.provider_id == ProviderProfile.user_id)
+                .where(
+                    subscribed_to(service.id),
+                    # The broadcast's own definitions, so the two can't drift.
+                    *stage_conditions(None, _VARIANT_ADDED_STAGES),
+                    User.role == UserRole.PROVIDER,
+                )
+            ).all()
+    except Exception as exc:
+        # Nothing has been sent yet, so a retry can't double-push.
+        raise self.retry(exc=exc) from exc
+
+    by_language: dict[str, list[str]] = {}
+    # The row carries ``phone``, which is all the kill switch reads.
+    for row in rows:
+        by_language.setdefault(push_language(row), []).append(row.fcm_token)
+
+    data = {
+        "type": "pricing",
+        "event": "variant_added",
+        "service_id": service_id,
+        "variant_id": str(variant_id),
+    }
+    for lang, tokens in by_language.items():
+        title, body = provider_push_copy("variant_added", lang, service=service_name, label=label)
+        summary["recipient_count"] += len(tokens)
+        try:
+            sent = send_multicast(tokens=tokens, title=title, body=body, data=data)
+        except Exception:
+            logger.exception(
+                "variant_added_push_failed variant_id=%s lang=%s tokens=%d",
+                variant_id,
+                lang,
+                len(tokens),
+            )
+            summary["failure_count"] += len(tokens)
+            continue
+        summary["success_count"] += sent["success_count"]
+        summary["failure_count"] += sent["failure_count"]
+
+    logger.info(
+        "variant_added_push_sent variant_id=%s service_id=%s recipients=%d success=%d failure=%d",
+        variant_id,
+        service_id,
+        summary["recipient_count"],
+        summary["success_count"],
+        summary["failure_count"],
+    )
+    return summary
 
 
 # SVC-371: a release's ``app_versions.platform`` → the ``users.fcm_platform``

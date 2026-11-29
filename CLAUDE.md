@@ -6,6 +6,25 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 FastAPI + SQLAlchemy 2.0 async backend for an on-demand home services marketplace (Urban Company-style). Phone/OTP auth, geo-based provider matching, booking state machine, Razorpay payments, FCM push, and WebSocket tracking.
 
+## Claude skills (reach for these first)
+
+KALP AI's custom skill library — [`kalpai-skills`](https://github.com/kalpai-assistant/kalpai-skills) — is installed globally at `~/.claude/skills/`. Fresh agents should route to these before rolling their own approach.
+
+| Situation in this repo | Skill |
+|---|---|
+| Picking up a Jira ticket (make-or-plan, branch name, hands-off check) | `jira-triage` |
+| Non-trivial work spanning >1 file or >1 reversible step | `planning` |
+| New integration, cross-service change, breaking schema change | `architecture-design` |
+| Proposing or writing tests (every test must name the failure it catches) | `meaningful-testing` |
+| Opening or self-reviewing a PR (correctness-first, block/comment/nit/approve) | `kalpai-review` (NOT built-in `/review`) |
+| Writing a run doc or spawn prompt for a sub-agent | `handoff-writer` |
+| Launching an epic with 3+ subtasks / parallel sub-agents | `epic-orchestrator` |
+| Cutting a release or publishing an artifact | `release-engineer` |
+
+**Backend-specific:** `meaningful-testing` bakes in the universal rule — integration tests hit **real local Postgres** (via `docker-compose up -d postgres redis`), never a mock. See the webhook harness under `tests/fixtures/webhooks/` for the captured-payload pattern this skill enforces.
+
+**Install if missing:** `git clone https://github.com/kalpai-assistant/kalpai-skills.git && cd kalpai-skills && ./install.sh`. See [LIBRARY.md](https://github.com/kalpai-assistant/kalpai-skills/blob/main/LIBRARY.md) for the user manual, update workflow, and add-a-skill workflow.
+
 ## Commands
 
 **Dependency management** uses `uv` (not pip):
@@ -135,6 +154,14 @@ Doorstep OTP (4-digit, stored in Redis) is required to transition from `en_route
 ### Provider/Pro language (SVC-374)
 
 `users.preferred_language` is `en` / `hi` / `mr` (DB CHECK) or NULL = never chosen, which the app's one-time prompt keys off, so it has no default. Set with `PATCH /users/me/language` `{"language": ...}` → 204 (open to every role, since a Pro is a consumer account); read on `GET /users/me`. Provider/Pro pushes (`PROVIDER_PUSH_EVENTS`, the payout pushes, the release push) go out in it via `provider_push_copy`; customer events are always English, decided per event and recipient, never per role (`cancelled` is localised only for the SP). Hindi/Marathi copy lives in `PROVIDER_PUSH_TRANSLATIONS`; a test fails if a key or placeholder is missing. Provider/Pro errors carry a stable `code` for the app to translate. **Kill switch:** `I18N_MODE` = `off` (default) / `testers` (phones in `I18N_TESTER_PHONES`) / `on`, via `app/utils/i18n.py::i18n_enabled`. While it's off for a user, every push is English and `GET /users/me` returns `i18n_enabled: false` so the app hides the picker; `PATCH /users/me/language` still saves. The release push goes to consumers and provider-role SPs, never admins.
+
+### "Notify me" service alerts (SVC-484)
+
+`service_alerts` holds a customer's "Notify me" on a tile that shows no price. `GET` / `PUT` / `DELETE /users/me/service-alerts[/{service_id}]` (`PUT` body `{lat, lng}`). The server picks the kind from the tile's rules at the point: not served → `coming_soon`, served but not listable → `no_pros_online`, listable → 409 `SERVICE_ALREADY_AVAILABLE`. One open alert per user + service (partial unique index); a second `PUT` moves it and restarts the 45 days. Nothing is written on expiry; readers filter `expires_at > now`. The rules (`served_at`, `listable_at` in `app/services/service_alert_service.py`) read the same join as the tile (`from_price_service.serving_prices`) and pick stages by name from `provider_matching`. The beat sweep `notify_service_alerts` (120 s) is 2 statements per run: `coming_soon` fires when served; `no_pros_online` when listable with "online" swapped for `is_online AND online_since <= now − 10 min`. One English push per customer, nothing 22:00–08:00 IST, once per alert; no token / failed push leaves it open. After commit it deletes the from-prices cache key at each notified point. `provider_profiles.online_since` is written only on the off → on switch in `ProviderService.set_online_status`. Account deletion deletes the user's alerts.
+
+### New-variant push (SVC-487)
+
+When ops creates a variant (`AdminVariantService.create`) on an **active** service, `send_variant_added_notification` is enqueued after commit and asks that service's SPs to price it: everyone in `provider_services` for the service with KYC verified, an active account, the provider role and a token. Team Pros never get it (prices are per SP). Nothing fires on a switched-off service, a PATCH or a switch off/on. One multicast per push language (key `variant_added`); data `{type: "pricing", event: "variant_added", service_id, variant_id}`. The task retries only its reads, never after a send, and skips a variant or service switched off since.
 
 ### Auth Flow
 

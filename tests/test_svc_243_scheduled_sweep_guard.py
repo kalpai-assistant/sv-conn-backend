@@ -143,6 +143,8 @@ def _seed_unpaid(sync_factory, made, *, scheduled_at: datetime | None, age: int 
             consumer_address_id=address.id,
             status=BookingStatus.REQUESTED,
             service_amount=Decimal("500"),
+            # SVC-408 made this NOT NULL; a booking locks its service amount.
+            locked_price=Decimal("500"),
             discount_amount=Decimal("0"),
             platform_commission=Decimal("100"),
             provider_payout=Decimal("400"),

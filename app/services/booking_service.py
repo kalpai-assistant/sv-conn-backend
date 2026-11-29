@@ -9,9 +9,10 @@ import uuid
 from collections.abc import Iterable
 from datetime import UTC, datetime
 from decimal import Decimal
+from typing import NamedTuple
 
 from fastapi import status
-from sqlalchemy import func, select, update
+from sqlalchemy import case, func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -40,11 +41,13 @@ from app.models.booking_assignment_event import BookingAssignmentEvent
 from app.models.booking_item import BookingItem
 from app.models.booking_offer import BookingOffer, OfferResponse
 from app.models.booking_status_log import BookingStatusLog
+from app.models.category import Category
 from app.models.professional import Professional
 from app.models.provider_profile import KYCStatus, ProviderProfile
 from app.models.review import Review
 from app.models.service import Service
 from app.models.service_variant import ServiceVariant
+from app.models.sp_service_pricing import SpServicePricing
 from app.models.user import User, UserRole
 from app.schemas.booking import (
     AssignmentTimelineItem,
@@ -57,6 +60,9 @@ from app.schemas.booking import (
     TimelinePro,
 )
 from app.services.admin_audit import AuditActor, audit_admin_action, snapshot
+from app.services.commission import commission_gst, split_at_price
+from app.services.commission_changes import apply_due_commission_changes
+from app.services.marketplace_events import money, record_server_event
 from app.services.provider_matching import (
     is_eligible_provider_multi_stmt,
 )
@@ -78,6 +84,10 @@ JOB_NOT_FOUND = "JOB_NOT_FOUND"
 PROVIDER_EN_ROUTE = "PROVIDER_EN_ROUTE"
 # SVC-326: the SP has switched off taking jobs itself.
 SELF_NOT_TAKING_JOBS = "SELF_NOT_TAKING_JOBS"
+# SVC-479: the SP the customer picked can't be offered this booking right now.
+SP_UNAVAILABLE = "SP_UNAVAILABLE"
+# SVC-411: the chosen SP charges something other than what the customer was quoted.
+PRICE_CHANGED = "PRICE_CHANGED"
 
 # Admin timeline tie-break (SVC-333), see ``admin_timeline``. A Pro arriving
 # (claimed / repicked) sorts after a status row stamped the same instant; any
@@ -337,6 +347,7 @@ class BookingService:
         scheduled_at: datetime | None = None,
         payment_method: str = "online",
         coupon_code: str | None = None,
+        sp_id: uuid.UUID | None = None,
     ) -> Booking:
         """Create a booking from a cart of one or more services.
 
@@ -357,6 +368,22 @@ class BookingService:
            cart at creation because no provider is currently online would
            surface "no pros nearby" as a POST failure instead of the
            tracking-screen state the frontend already handles (5.7).
+
+        ``sp_id`` (SVC-479) is the SP the customer picked in the marketplace.
+        That one SP *is* checked here, with the same rules the broadcast uses,
+        for every service in the cart: the customer chose them, so "they can't
+        take it" is an answer the app can act on at once by re-picking (409
+        ``SP_UNAVAILABLE``, nothing written). Without ``sp_id`` none of this
+        runs and the booking is the open broadcast it always was.
+
+        With ``sp_id`` every item is also billed at that SP's price for its
+        variant, locked against the ``quoted_price`` the customer saw (SVC-411,
+        ``_lock_sp_prices``), and split by ``commission.split_at_price``.
+
+        Every item, with or without ``sp_id``, also pays GST on its commission
+        at its service's category ``commission_gst_pct`` (SVC-410,
+        ``commission.commission_gst``), stored in ``commission_gst`` and taken
+        off ``provider_payout``.
         """
         if not items:
             raise ValueError("Booking must have at least one service")
@@ -366,6 +393,13 @@ class BookingService:
         # worse if a client ever pushes to the ``quantity <= 10`` limit
         # across ten distinct services.
         service_ids = [i.service_id for i in items]
+        # SVC-486: make any commission change that is due on these services
+        # live first, so a booking made at or after 00:00 IST on its date is
+        # split at the new percent even before the sweep runs. Nothing due (the
+        # normal case): one unlocked read. Something due: services, then
+        # variants, then the change rows FOR UPDATE, in id order. That is the
+        # admin editor's order, and it is taken before _lock_sp_prices below.
+        await apply_due_commission_changes(self.db, service_ids=service_ids)
         rows = await self.db.execute(
             select(Service)
             .where(Service.id.in_(service_ids))
@@ -400,10 +434,38 @@ class BookingService:
                         f"or does not belong to service {item.service_id}"
                     )
 
+        # SVC-411: variant id -> the chosen SP's unit price, locked for this
+        # transaction. Empty without sp_id.
+        sp_prices: dict[uuid.UUID, Decimal] = {}
+        if sp_id is not None:
+            await self._require_chosen_sp_eligible(sp_id, service_ids, address_id)
+            sp_prices = await self._lock_sp_prices(sp_id, items)
+
         # Legacy split (SVC-150) used for services that don't yet carry
         # variants — the pre-Pune-pricing rows. Once every seed row has a
         # variant this branch dies.
         commission_rate = to_decimal(settings.PLATFORM_COMMISSION_PERCENT) / 100
+
+        # SVC-410: the GST on the commission, by each service's own category
+        # (the row SVC-412's pricing screen joins, so the screen and the
+        # booking agree). One query; never ``svc.category``, which would lazy
+        # load. Service.category_id is NOT NULL with an FK, so every service
+        # has a rate.
+        category_ids = {svc.category_id for svc in services_by_id.values()}
+        gst_rows = await self.db.execute(
+            select(Category.id, Category.commission_gst_pct).where(Category.id.in_(category_ids))
+        )
+        gst_pct_by_category: dict[uuid.UUID, Decimal] = dict(gst_rows.tuples().all())
+
+        class _ItemLine(NamedTuple):
+            req: CreateBookingItemRequest
+            svc: Service
+            variant: ServiceVariant | None
+            unit_price: Decimal
+            total_price: Decimal
+            platform_commission: Decimal
+            commission_gst: Decimal
+            provider_payout: Decimal
 
         # First pass: compute totals so we can seed the Booking row with the
         # aggregates. Second pass (after flush) creates the item rows keyed
@@ -412,17 +474,7 @@ class BookingService:
         # any more (launch summary is 70/30, verticals 65/35), so we no
         # longer derive it from PLATFORM_COMMISSION_PERCENT when a variant
         # is in play.
-        item_lines: list[
-            tuple[
-                CreateBookingItemRequest,
-                Service,
-                ServiceVariant | None,
-                Decimal,
-                Decimal,
-                Decimal,
-                Decimal,
-            ]
-        ] = []
+        item_lines: list[_ItemLine] = []
         for item in items:
             svc = services_by_id[item.service_id]
             variant: ServiceVariant | None = None
@@ -434,13 +486,19 @@ class BookingService:
                 # in the schema comment on CreateBookingItemRequest.
                 variant = next((v for v in svc.variants if v.is_active), None)
 
-            if variant is not None:
+            if sp_id is not None:
+                # SVC-411: the chosen SP's price, with the variant's own
+                # commission share of it. The schema made every item name a
+                # variant, so ``variant`` is set.
+                assert variant is not None
+                unit_price = sp_prices[variant.id]
+                total_price = to_decimal(unit_price * item.quantity)
+                platform_commission, _ = split_at_price(variant, total_price)
+            elif variant is not None:
                 unit_price = to_decimal(variant.base_price)
-                unit_provider_payout = to_decimal(variant.provider_payout)
                 unit_platform_commission = to_decimal(variant.platform_commission)
                 total_price = to_decimal(unit_price * item.quantity)
                 platform_commission = to_decimal(unit_platform_commission * item.quantity)
-                provider_payout = to_decimal(unit_provider_payout * item.quantity)
             else:
                 # Pre-variant service: fall back to services.base_price + the
                 # config-driven split. Once the seed loads every service with
@@ -448,26 +506,31 @@ class BookingService:
                 unit_price = to_decimal(svc.base_price)
                 total_price = to_decimal(unit_price * item.quantity)
                 platform_commission = to_decimal(total_price * commission_rate)
-                provider_payout = total_price - platform_commission
+
+            # SVC-410, on every path: the GST on the commission comes out of
+            # the SP's share, so commission + GST + payout = the item total.
+            gst = commission_gst(platform_commission, gst_pct_by_category[svc.category_id])
+            provider_payout = total_price - platform_commission - gst
 
             item_lines.append(
-                (
-                    item,
-                    svc,
-                    variant,
-                    unit_price,
-                    total_price,
-                    platform_commission,
-                    provider_payout,
+                _ItemLine(
+                    req=item,
+                    svc=svc,
+                    variant=variant,
+                    unit_price=unit_price,
+                    total_price=total_price,
+                    platform_commission=platform_commission,
+                    commission_gst=gst,
+                    provider_payout=provider_payout,
                 )
             )
 
-        # Line tuple indices (item, svc, variant, unit_price, total_price,
-        # platform_commission, provider_payout) — the totals are the last
-        # three, one shift right of the pre-variant tuple.
-        total_service_amount = sum((line[4] for line in item_lines), start=Decimal(0))
-        total_platform_commission = sum((line[5] for line in item_lines), start=Decimal(0))
-        total_provider_payout = sum((line[6] for line in item_lines), start=Decimal(0))
+        total_service_amount = sum((line.total_price for line in item_lines), start=Decimal(0))
+        total_platform_commission = sum(
+            (line.platform_commission for line in item_lines), start=Decimal(0)
+        )
+        total_commission_gst = sum((line.commission_gst for line in item_lines), start=Decimal(0))
+        total_provider_payout = sum((line.provider_payout for line in item_lines), start=Decimal(0))
 
         # Coupon application. Validated with the cart total *before* the
         # booking row is added so an invalid code refuses the request cleanly
@@ -495,13 +558,22 @@ class BookingService:
             scheduled_at=scheduled_at,
             doorstep_otp=self._generate_doorstep_otp(),
             service_amount=total_service_amount,
+            # SVC-408 / SVC-411: the sum of the item totals, before any coupon
+            # (like service_amount). With sp_id those are the chosen SP's
+            # locked prices; without it, the catalogue's.
+            locked_price=total_service_amount,
             platform_commission=total_platform_commission,
+            commission_gst=total_commission_gst,
             provider_payout=total_provider_payout,
             # Decimal end to end since SVC-181 (was via float(); see the
             # coupon-application block above).
             discount_amount=discount_amount,
             payment_method=payment_method,
         )
+        if sp_id is not None:
+            # Set only when given, so a booking without one is built exactly
+            # as before.
+            booking.chosen_sp_id = sp_id
         self.db.add(booking)
         await self.db.flush()
 
@@ -526,15 +598,8 @@ class BookingService:
         # it now would count as a mutation rather than a load, tripping the
         # ``raise_on_sql`` sentinel we depend on for read-path hygiene.
         item_rows: list[BookingItem] = []
-        for (
-            req,
-            svc,
-            variant,
-            unit_price,
-            total_price,
-            platform_commission,
-            provider_payout,
-        ) in item_lines:
+        for line in item_lines:
+            svc, variant = line.svc, line.variant
             item_row = BookingItem(
                 booking_id=booking.id,
                 service_id=svc.id,
@@ -543,15 +608,16 @@ class BookingService:
                 # Once the seed loads every service with variants this
                 # stays populated on every row.
                 service_variant_id=variant.id if variant is not None else None,
-                quantity=req.quantity,
+                quantity=line.req.quantity,
                 # unit_price comes from the variant when present, from
                 # services.base_price otherwise. Either way it's snapshotted
                 # here so a later price update on the catalogue does not
                 # retro-alter the bill.
-                unit_price=unit_price,
-                total_price=total_price,
-                platform_commission=platform_commission,
-                provider_payout=provider_payout,
+                unit_price=line.unit_price,
+                total_price=line.total_price,
+                platform_commission=line.platform_commission,
+                commission_gst=line.commission_gst,
+                provider_payout=line.provider_payout,
             )
             # Same reasoning as `items` below: populate the relationship
             # attributes manually so the response builder that runs after
@@ -578,6 +644,28 @@ class BookingService:
         # INSERT on the next flush.
         set_committed_value(booking, "items", item_rows)
 
+        if sp_id is not None:
+            # SVC-419: one event per item of a chosen-SP booking, in this
+            # transaction, so a booking that fails later leaves none. Every
+            # item names its variant here (SVC-411). No rank: the server never
+            # knows it; the app's ``marketplace.sp_selected`` carries it.
+            for line in item_lines:
+                assert line.variant is not None
+                await record_server_event(
+                    self.db,
+                    "booking.marketplace_created",
+                    user_id=consumer_id,
+                    sp_id=sp_id,
+                    booking_id=booking.id,
+                    service_id=line.svc.id,
+                    service_variant_id=line.variant.id,
+                    payload={
+                        "locked_price": money(line.unit_price),
+                        "quantity": line.req.quantity,
+                        "reference_price": money(line.variant.base_price),
+                    },
+                )
+
         # The 201 carries the address like every other booking response (SVC-170).
         await self.attach_addresses([booking])
 
@@ -595,6 +683,90 @@ class BookingService:
         await self.attach_professionals([booking])
 
         return booking
+
+    async def _require_chosen_sp_eligible(
+        self, sp_id: uuid.UUID, service_ids: list[uuid.UUID], address_id: uuid.UUID
+    ) -> None:
+        """409 ``SP_UNAVAILABLE`` unless ``sp_id`` passes the broadcast's
+        eligibility rules for the whole cart at this address (SVC-479).
+
+        No ``booking_id`` goes to the statement: the booking doesn't exist yet,
+        and the chosen-SP rule it would add is about this very SP. An address
+        with no location fails it, as the broadcast would.
+        """
+        address = await self.db.get(Address, address_id)
+        location = address.location if address is not None else None
+        eligible = None
+        if location is not None:
+            eligible = (
+                await self.db.execute(is_eligible_provider_multi_stmt(service_ids, location, sp_id))
+            ).scalar_one_or_none()
+        if eligible is None:
+            raise AppException(
+                "This professional can't take your booking right now. Please pick another.",
+                status_code=status.HTTP_409_CONFLICT,
+                code=SP_UNAVAILABLE,
+            )
+
+    async def _lock_sp_prices(
+        self, sp_id: uuid.UUID, items: list[CreateBookingItemRequest]
+    ) -> dict[uuid.UUID, Decimal]:
+        """The chosen SP's unit price for every item's variant, checked against
+        the customer's ``quoted_price`` (SVC-411). Returns variant id -> price.
+
+        The rows are read ``FOR SHARE``, so an SP editing a price waits for this
+        booking's transaction to end, and a booking that waited on an edit sees
+        the edited price: a change can't slip in between the check and the
+        insert.
+
+        An item with no row, or a switched-off one, is a 409 ``SP_UNAVAILABLE``:
+        there's no price to show, so the customer re-picks. That wins over a
+        price difference elsewhere in the cart. Otherwise every item whose price
+        differs (exactly, to the paisa) is listed in one 409 ``PRICE_CHANGED``.
+        Both are raised before anything is written.
+        """
+        variant_ids = [item.service_variant_id for item in items]
+        rows = await self.db.scalars(
+            select(SpServicePricing)
+            .where(
+                SpServicePricing.sp_id == sp_id,
+                SpServicePricing.service_variant_id.in_(variant_ids),
+            )
+            .with_for_update(read=True)
+        )
+        prices = {row.service_variant_id: row for row in rows}
+
+        if any(
+            (row := prices.get(item.service_variant_id)) is None or not row.is_active
+            for item in items
+        ):
+            raise AppException(
+                "This professional can't take your booking right now. Please pick another.",
+                status_code=status.HTTP_409_CONFLICT,
+                code=SP_UNAVAILABLE,
+            )
+
+        changed = [
+            {
+                "service_id": str(item.service_id),
+                "service_variant_id": str(item.service_variant_id),
+                # JSON numbers, like the sheet's price_amount.
+                "quoted_price": float(to_decimal(item.quoted_price)),
+                "current_price": float(to_decimal(prices[item.service_variant_id].price_amount)),
+            }
+            for item in items
+            if to_decimal(item.quoted_price)
+            != to_decimal(prices[item.service_variant_id].price_amount)
+        ]
+        if changed:
+            raise AppException(
+                "This professional's price has changed. Please check the new price.",
+                status_code=status.HTTP_409_CONFLICT,
+                code=PRICE_CHANGED,
+                details={"items": changed},
+            )
+
+        return {variant_id: to_decimal(row.price_amount) for variant_id, row in prices.items()}
 
     # ------------------------------------------------------------------
     # Fetch single booking
@@ -671,7 +843,9 @@ class BookingService:
 
         service_ids = [item.service_id for item in booking.items]
         eligible = await self.db.execute(
-            is_eligible_provider_multi_stmt(service_ids, address.location, provider_id)
+            is_eligible_provider_multi_stmt(
+                service_ids, address.location, provider_id, booking_id=booking.id
+            )
         )
         if eligible.scalar_one_or_none() is None:
             raise UnauthorizedAction("You were not offered this booking", code="NOT_OFFERED")
@@ -822,6 +996,7 @@ class BookingService:
                         [item.service_id for item in booking.items],
                         address.location,
                         provider_id,
+                        booking_id=booking.id,
                     )
                 )
                 if eligible.scalar_one_or_none() is None:
@@ -860,6 +1035,10 @@ class BookingService:
         exist. Declining an already-answered offer is a no-op rather than an
         error: the provider's intent is satisfied either way, and the common
         cause is a double tap.
+
+        SVC-479: when the decliner is the booking's chosen SP, nobody else can
+        be offered it, so the booking ends here (``_end_for_chosen_sp``) instead
+        of waiting out the timer.
         """
         row = (
             await self.db.execute(
@@ -875,6 +1054,20 @@ class BookingService:
 
         if row.response is not None:
             return
+
+        booking = await self.db.get(Booking, booking_id)
+        if booking is not None and booking.chosen_sp_id == provider_id:
+            # Locked and re-read, so a sweep or an accept that got there first
+            # is seen: then it's only a decline, as below.
+            booking = await self.db.get(
+                Booking, booking_id, with_for_update=True, populate_existing=True
+            )
+            if booking.status is BookingStatus.REQUESTED and booking.provider_id is None:
+                row.response = OfferResponse.DECLINED
+                row.responded_at = datetime.now(UTC)
+                await self._end_for_chosen_sp(booking, reason="chosen_sp_declined")
+                await self.db.commit()
+                return
 
         row.response = OfferResponse.DECLINED
         row.responded_at = datetime.now(UTC)
@@ -1012,7 +1205,9 @@ class BookingService:
             await self.attach_items([booking])
             service_ids = [item.service_id for item in booking.items]
             eligible = await self.db.execute(
-                is_eligible_provider_multi_stmt(service_ids, address.location, provider_id)
+                is_eligible_provider_multi_stmt(
+                    service_ids, address.location, provider_id, booking_id=booking.id
+                )
             )
             if eligible.scalar_one_or_none() is None:
                 # 403 here is correct — this is "you should never have been able
@@ -1408,6 +1603,13 @@ class BookingService:
           cycle afresh: a full window, then the second offer (SVC-344).
 
         The router enqueues the consumer push and the re-broadcast after commit.
+
+        SVC-479: a booking with a chosen SP has nobody else to go to, so once it
+        is back at REQUESTED it ends straight away (``_end_for_chosen_sp``), for
+        all three callers. Ended from REQUESTED, not ACCEPTED, so a paid one
+        refunds in full with no cancellation fee. The router's
+        ``notify_reopen_outcome`` then sends no "reopened" push and no
+        re-broadcast.
         """
         allowed = VALID_TRANSITIONS.get(booking.status, [])
         if BookingStatus.REQUESTED not in allowed:
@@ -1447,6 +1649,10 @@ class BookingService:
                 "released_by_provider": str(releasing_sp) if releasing_sp else None,
             },
         )
+        if booking.chosen_sp_id is not None:
+            await self._end_for_chosen_sp(
+                booking, reason="chosen_sp_released", reopen_reason=reason
+            )
         await self.db.flush()
         await self.attach_addresses([booking])
         await self.attach_items([booking])
@@ -1459,6 +1665,54 @@ class BookingService:
             releasing_sp,
         )
         return booking
+
+    async def _end_for_chosen_sp(
+        self, booking: Booking, reason: str, reopen_reason: str | None = None
+    ) -> None:
+        """End a REQUESTED booking whose chosen SP won't take it (SVC-479).
+
+        The caller holds the row lock. No re-broadcast and no timer: the
+        customer picked this SP, and offering it to someone else at this SP's
+        price is what the marketplace must not do.
+
+        * PAID → the no-taker system cancel, a full refund. If Razorpay refuses,
+          that raises and the caller's whole transaction rolls back.
+        * otherwise (cash, or not paid yet) → EXPIRED, which needs no refund.
+
+        Then one consumer push, ``chosen_sp_unavailable``, after commit. It
+        replaces ``no_taker_refunded``, so a refunded customer hears once.
+        """
+        metadata = {"actor": "system", "reason": reason}
+        if reopen_reason is not None:
+            metadata["reopen_reason"] = reopen_reason
+        if booking.payment_status is PaymentStatus.PAID:
+            await self._system_cancel_no_taker(booking, metadata=metadata)
+        else:
+            booking.status = BookingStatus.EXPIRED
+            booking.doorstep_otp = None
+            await self._log_transition(
+                booking_id=booking.id,
+                from_status=BookingStatus.REQUESTED.value,
+                to_status=BookingStatus.EXPIRED.value,
+                changed_by=None,
+                metadata=metadata,
+                note=f"system: {reason}",
+            )
+            await self.db.flush()
+        logger.info(
+            "booking.chosen_sp_ended booking_id=%s reason=%s status=%s",
+            booking.id,
+            reason,
+            booking.status.value,
+        )
+        booking_key = str(booking.id)
+
+        def _push() -> None:
+            from app.tasks.notification_tasks import send_booking_notification
+
+            send_booking_notification.delay(booking_id=booking_key, event="chosen_sp_unavailable")
+
+        call_after_commit(self.db, _push)
 
     async def transition_status(
         self,
@@ -1716,7 +1970,7 @@ class BookingService:
         await self._system_cancel_no_taker(booking)
         return "refunded"
 
-    async def _system_cancel_no_taker(self, booking: Booking) -> None:
+    async def _system_cancel_no_taker(self, booking: Booking, metadata: dict | None = None) -> None:
         """REQUESTED → CANCELLED by the system, refunding everything the
         customer paid.
 
@@ -1725,6 +1979,9 @@ class BookingService:
         is idempotent on the payment row. If Razorpay refuses, that raises and
         the caller's transaction rolls this whole cancel back: the booking stays
         REQUESTED + PAID for the next sweep, never "cancelled" without a refund.
+
+        ``metadata`` replaces the status log's ``no_taker`` reason, for a chosen
+        SP that turned the booking down (SVC-479).
         """
         old_status = booking.status
         booking.status = BookingStatus.CANCELLED
@@ -1737,7 +1994,7 @@ class BookingService:
             to_status=BookingStatus.CANCELLED.value,
             # NULL: the system, not a person.
             changed_by=None,
-            metadata={"actor": "system", "reason": "no_taker"},
+            metadata=metadata or {"actor": "system", "reason": "no_taker"},
             note="system: no professional available",
         )
         await self.db.flush()
@@ -2142,13 +2399,29 @@ class BookingService:
         call_after_commit(self.db, _push)
 
     async def _increment_completed_jobs(self, provider_user_id: uuid.UUID) -> None:
-        """Atomically increment total_completed_jobs on the provider's profile."""
-        from sqlalchemy import update
+        """Atomically add 1 to the SP's total_completed_jobs and, once its new-SP
+        boost has started, to boost_completed_jobs_count too (SVC-414).
 
+        One UPDATE for both, so concurrent completions can't lose a count. The
+        boost count keeps going after the window is over: stopping it would mean
+        reading pricing_config on every completion, and the extra count changes
+        nothing, because ``is_boosted`` already ends the boost at
+        ``boost_window_days`` or ``boost_window_jobs``. It never goes down on a
+        refund, dispute or cancellation.
+        """
         await self.db.execute(
             update(ProviderProfile)
             .where(ProviderProfile.user_id == provider_user_id)
-            .values(total_completed_jobs=ProviderProfile.total_completed_jobs + 1)
+            .values(
+                total_completed_jobs=ProviderProfile.total_completed_jobs + 1,
+                boost_completed_jobs_count=case(
+                    (
+                        ProviderProfile.boost_eligible_at.is_not(None),
+                        ProviderProfile.boost_completed_jobs_count + 1,
+                    ),
+                    else_=ProviderProfile.boost_completed_jobs_count,
+                ),
+            )
         )
 
     @staticmethod
