@@ -179,6 +179,62 @@ async def test_pending_with_no_requesting_sp_includes_every_pending(db_session):
     assert {h.request_id for h in hits} == {ra.id, rb.id}
 
 
+async def test_endpoint_hides_deleted_sps_pending_request(client, db_session, auth_headers):
+    """FAILURE CAUGHT: decision 6 (SVC-438) missing or regressed, so a deleted
+    SP's proposed name keeps showing to SPs as "already asked for"."""
+    category = await _category(db_session)
+    caller, gone = await _sp(db_session), await _sp(db_session)
+    gone.deleted_at = func.now()
+    await _request(db_session, gone, category, "Terrace waterproofing")
+
+    response = await client.post(
+        URL,
+        json={"proposed_name": "Terrace waterproofing", "category_id": str(category.id)},
+        headers=auth_headers(str(caller.id), "provider"),
+    )
+
+    assert response.status_code == 200
+    assert response.json() == []
+
+
+async def test_endpoint_still_shows_live_sps_pending_but_not_callers_own(
+    client, db_session, auth_headers
+):
+    """FAILURE CAUGHT: the deleted-SP join written so it drops live SPs too, or
+    the rewrite losing the caller's own-request exclusion."""
+    category = await _category(db_session)
+    caller, live, gone = await _sp(db_session), await _sp(db_session), await _sp(db_session)
+    gone.deleted_at = func.now()
+    kept = await _request(db_session, live, category, "Terrace waterproofing")
+    await _request(db_session, gone, category, "Terrace waterproofing")
+    await _request(db_session, caller, category, "Terrace waterproofing")
+
+    response = await client.post(
+        URL,
+        json={"proposed_name": "Terrace waterproofing", "category_id": str(category.id)},
+        headers=auth_headers(str(caller.id), "provider"),
+    )
+
+    assert response.status_code == 200
+    assert [h["request_id"] for h in response.json()] == [str(kept.id)]
+
+
+async def test_admin_caller_also_skips_deleted_sps_pending(db_session):
+    """FAILURE CAUGHT: the deleted-SP filter put only on the SP path, when
+    decision 6 says every caller (``requesting_sp_id=None`` is the admin's)."""
+    category = await _category(db_session)
+    live, gone = await _sp(db_session), await _sp(db_session)
+    gone.deleted_at = func.now()
+    kept = await _request(db_session, live, category, "Terrace waterproofing")
+    await _request(db_session, gone, category, "Terrace waterproofing")
+
+    hits = await _detector(db_session).find_similar(
+        "Terrace waterproofing", category_id=category.id
+    )
+
+    assert [h.request_id for h in hits] == [kept.id]
+
+
 # -- filters --------------------------------------------------------------------
 
 

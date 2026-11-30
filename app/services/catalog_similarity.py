@@ -30,6 +30,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.category import Category
 from app.models.service import Service
 from app.models.service_request import ServiceRequest, ServiceRequestStatus
+from app.models.user import User
 
 NAME_THRESHOLD = 0.3
 DESCRIPTION_THRESHOLD = 0.4
@@ -134,6 +135,9 @@ class PendingRequestOverlapDetector:
 
     ``requesting_sp_id`` excludes that SP's own requests; ``None`` (an admin
     caller) includes every PENDING request.
+
+    A deleted SP's requests (``users.deleted_at`` set) are left out for every
+    caller (SVC-438): nobody is left to approve them for.
     """
 
     def __init__(self, db: AsyncSession):
@@ -161,7 +165,12 @@ class PendingRequestOverlapDetector:
                 score.label("score"),
             )
             .join(Category, Category.id == ServiceRequest.proposed_category_id)
-            .where(ServiceRequest.status == ServiceRequestStatus.PENDING.value, matches)
+            .join(User, User.id == ServiceRequest.sp_id)
+            .where(
+                ServiceRequest.status == ServiceRequestStatus.PENDING.value,
+                User.deleted_at.is_(None),
+                matches,
+            )
             .order_by(score.desc(), ServiceRequest.id)
             .limit(limit)
         )
