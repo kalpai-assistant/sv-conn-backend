@@ -219,7 +219,69 @@ VIEWS_V1: tuple[MatView, ...] = (
     ),
 )
 
-CURRENT_VIEWS = VIEWS_V1
+_SR_WEEK = "date_trunc('week', {col} AT TIME ZONE 'Asia/Kolkata')::date"
+
+# SVC-443: service request metrics. A separate tuple, added by its own migration
+# (which imports it, so it is frozen like VIEWS_V1). Every view leaves out an SP
+# whose account is deleted (users.deleted_at), the admin queue's rule.
+# service_requests.status is varchar + CHECK holding the upper-case value.
+VIEWS_SERVICE_REQUESTS_V1: tuple[MatView, ...] = (
+    MatView(
+        "mv_service_requests",
+        # One row per request. resolved_week / resolution_hours are null until
+        # an admin resolves it; parent_name is null for a level-1 category.
+        f"""
+        SELECT r.id,
+               r.sp_id,
+               r.status,
+               r.created_at,
+               r.resolved_at,
+               {_SR_WEEK.format(col="r.created_at")} AS created_week,
+               {_SR_WEEK.format(col="r.resolved_at")} AS resolved_week,
+               extract(epoch FROM r.resolved_at - r.created_at) / 3600.0 AS resolution_hours,
+               r.proposed_category_id,
+               c.name AS category_name,
+               p.name AS parent_name
+        FROM service_requests r
+        JOIN users u ON u.id = r.sp_id
+        JOIN categories c ON c.id = r.proposed_category_id
+        LEFT JOIN categories p ON p.id = c.parent_id
+        WHERE u.deleted_at IS NULL
+        """,
+        ("id",),
+    ),
+    MatView(
+        "mv_sp_request_bans",
+        # Every ban, active or not; "active at as_of" is applied by the service.
+        """
+        SELECT b.id, b.sp_id, b.banned_until, b.cleared_at
+        FROM sp_request_bans b
+        JOIN users u ON u.id = b.sp_id
+        WHERE u.deleted_at IS NULL
+        """,
+        ("id",),
+    ),
+    MatView(
+        "mv_service_request_submits",
+        # One row per service_request.submitted server event. created_at is
+        # the submit transaction's time (server events have no occurred_at).
+        f"""
+        SELECT e.event_id,
+               e.sp_id,
+               e.created_at,
+               {_SR_WEEK.format(col="e.created_at")} AS week_start,
+               coalesce((e.payload->>'shown_hits')::int, 0) AS shown_hits
+        FROM marketplace_events e
+        JOIN users u ON u.id = e.sp_id
+        WHERE e.name = 'service_request.submitted'
+          AND u.deleted_at IS NULL
+        """,
+        ("event_id",),
+    ),
+)
+
+# Assigned above refresh_statements: its default argument binds at def time.
+CURRENT_VIEWS = VIEWS_V1 + VIEWS_SERVICE_REQUESTS_V1
 
 
 def create_statements(views: tuple[MatView, ...], if_not_exists: bool = False) -> list[str]:

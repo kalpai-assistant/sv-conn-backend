@@ -81,7 +81,7 @@ this table and fails if a new `/admin` route isn't in it.
 | Roles | Routes |
 |---|---|
 | admin, ops, support | `GET /admin/providers/kyc/pending`, `/providers/kyc/pending/count`, `/providers/{id}/kyc`, `/pros/{id}/kyc`, `/bookings`, `/bookings/{id}`, `/bookings/{id}/timeline`, `/providers`, `/providers/{id}`, `/providers/{id}/team`, `/providers/{id}/invites`, `/pros`, `/pros/{id}`, `/actions`, `/providers/pending-settlements`, `/providers/{id}/payouts`, `/providers/{id}/payout-bookings`, `/payouts/providers`, `/payouts/export.csv`, `/pricing/categories`, `/pricing/config`, `/coupons`, `/coupons/{code}`, `/catalog`, `/catalog/categories/{id}`, `/catalog/services/{id}`, `/disputes`, `/disputes/bookings/{id}`, `/service-requests`, `/service-requests/count`, `/service-requests/{id}` (SVC-440); `POST /admin/disputes`, `/disputes/{id}/review`, `/disputes/{id}/resolve` (SVC-431; support's refunds are capped); the support console (SVC-433): `GET /admin/support/lookup`, `/support/customers/{id}`, `/bookings/{id}/notes`, `/bookings/{id}/eligible-pros`; `POST /admin/bookings/{id}/notes`, `/bookings/{id}/contacted`, `/bookings/{id}/retry-dispatch`, `/bookings/{id}/reassign-pro` |
-| admin, ops | `POST /admin/providers/{id}/kyc/verify` + `reject`, `POST /admin/pros/{id}/kyc/verify` + `reject`, `POST /admin/bookings/{id}/cancel`, `POST /admin/providers/{id}/payout` + `requeue-failed`, `POST /admin/pros/{id}/force-remove` + `reassign` (team edits, SVC-427), `POST /services`, `PATCH` + `DELETE /services/{id}`, `PATCH /admin/pricing/categories/{id}` + `/pricing/config/{key}` (SVC-428), `POST /admin/coupons`, `PATCH /admin/coupons/{code}`, `POST /admin/coupons/{code}/deactivate` + `activate` (SVC-429), `POST /admin/catalog/categories` + `/catalog/services`, `PATCH /admin/catalog/categories/{id}` + `/catalog/services/{id}`, `POST .../deactivate` + `activate` on both (SVC-430), `POST /admin/catalog/services/{id}/variants`, `PATCH .../variants/{id}`, `POST .../variants/{id}/deactivate` + `activate`, `GET .../variants/{id}/price-impact` (SVC-481), `GET /admin/analytics/overview` + `/analytics/supply` (read-only dashboards, SVC-432), `GET /admin/service-requests/service-search`, `POST /admin/service-requests/{id}/reject` + `reject-with-recommendation` (SVC-442), `POST /admin/service-requests/{id}/approve` (SVC-441) |
+| admin, ops | `POST /admin/providers/{id}/kyc/verify` + `reject`, `POST /admin/pros/{id}/kyc/verify` + `reject`, `POST /admin/bookings/{id}/cancel`, `POST /admin/providers/{id}/payout` + `requeue-failed`, `POST /admin/pros/{id}/force-remove` + `reassign` (team edits, SVC-427), `POST /services`, `PATCH` + `DELETE /services/{id}`, `PATCH /admin/pricing/categories/{id}` + `/pricing/config/{key}` (SVC-428), `POST /admin/coupons`, `PATCH /admin/coupons/{code}`, `POST /admin/coupons/{code}/deactivate` + `activate` (SVC-429), `POST /admin/catalog/categories` + `/catalog/services`, `PATCH /admin/catalog/categories/{id}` + `/catalog/services/{id}`, `POST .../deactivate` + `activate` on both (SVC-430), `POST /admin/catalog/services/{id}/variants`, `PATCH .../variants/{id}`, `POST .../variants/{id}/deactivate` + `activate`, `GET .../variants/{id}/price-impact` (SVC-481), `GET /admin/analytics/overview` + `/analytics/supply` (read-only dashboards, SVC-432), `GET /admin/analytics/service-requests` (SVC-443), `GET /admin/service-requests/service-search`, `POST /admin/service-requests/{id}/reject` + `reject-with-recommendation` (SVC-442), `POST /admin/service-requests/{id}/approve` (SVC-441) |
 | admin, support | `GET /admin/users` |
 | admin | `GET /admin/audit`, `/audit/filters`, `PATCH /admin/users/{id}/deactivate`, `POST /admin/providers/{id}/payout/requeue-reversed` (a reversal is a compliance signal, SVC-426), `POST /admin/app-versions/{platform}/release` (also the CI token) |
 
@@ -528,6 +528,44 @@ enough history" (never 0).
 - Marketplace health (sheet / pick rank / boost) needs SVC-419's events and isn't
   here.
 
+### Service requests (SVC-443)
+
+`GET /admin/analytics/service-requests?weeks=` feeds the "Service requests" section
+of the Supply dashboard. Same gate (admin, ops), same `weeks` (1–52, default 12),
+same `as_of` and refresh as above; nothing audited. Three more views
+(`VIEWS_SERVICE_REQUESTS_V1`: `mv_service_requests`, `mv_sp_request_bans`,
+`mv_service_request_submits`), created by their own migration, so the rule about
+changing a column a view reads now covers `service_requests`, `sp_request_bans` and
+`marketplace_events` too.
+
+- **Deleted SPs:** a request, ban or submit event whose SP account is deleted
+  (`users.deleted_at`) is left out of every number, the admin queue's rule.
+- **Resolved** = status not PENDING (approved, rejected with reason, rejected with
+  recommendation); **hours to resolve** = `resolved_at - created_at`.
+- **Pending** (`pending.current`) = requests created at or before `as_of` and not
+  resolved, or resolved after it. At refresh time this equals the queue's Pending
+  count. `thirty_days_ago` is the same count at `as_of` − 30 days, using the
+  requests' timestamps (a request resolved since still counts back then);
+  `change` = current − thirty_days_ago.
+- **Volume** (`created`): requests created per IST week (Monday start).
+- **Approval** per IST week of `resolved_at`: `approved`, `rejected_with_reason`,
+  `rejected_with_recommendation`, `resolved` (their sum) and `approval_rate` =
+  approved / resolved, null with no resolutions.
+- **Time to resolution** per IST week of `resolved_at`: p50 / p90 of the hours
+  (`percentile_cont`, 1 decimal), null with none. The window figures in `totals`
+  are computed over every request resolved in the window, never averaged from the
+  weekly points.
+- **Top categories:** requests created in the window by `proposed_category_id`,
+  most first (ties by name), top 10, with the category's name and its parent (tile)
+  name; `parent_name` is null for a level-1 category.
+- **Spam-flagged SPs:** distinct SPs with a ban where `cleared_at` is null and
+  `banned_until > as_of`. A count only; the ban list isn't here.
+- **Similarity hit rate:** `service_request.submitted` events per IST week of their
+  `created_at` (`submitted`), those with `shown_hits ≥ 1` (`with_hits`) and
+  `hit_rate` = with_hits / submitted, null with none. Counted from the deployment
+  of SVC-443; earlier requests have no event.
+- `totals` holds every count and rate over the whole window.
+
 ## Analytics events (SVC-419)
 
 Marketplace analytics events land in one table, `marketplace_events`, so they can be
@@ -587,6 +625,7 @@ leaves no event. Server-generated `event_id`, `occurred_at` NULL.
 | --- | --- | --- | --- |
 | `sp.price_set` | `SpPricingService.set_price` (`PATCH /providers/me/pricing/{variant_id}`), only when a price is sent and differs from the stored one. An on/off toggle writes nothing. | user = the SP (this is `by_user_id`), sp, service, variant | `old_price` money or null (first price), `new_price` money, `out_of_bounds` = outside the recommended range (the price is saved anyway) |
 | `booking.marketplace_created` | `BookingService.create_booking`, only for a chosen-SP booking (`sp_id`), one row per item. An idempotent retry (SVC-158) doesn't run it again. | user = the customer, sp, booking, service, variant | `locked_price` = the item's unit price, `quantity`, `reference_price` = the variant's platform price (`base_price`) |
+| `service_request.submitted` (SVC-443) | `ServiceRequestService.submit` (`POST /providers/me/service-requests`), after the insert. A refused submit (423 / 429 / 422 / 409) writes nothing. | user = the SP, sp | `service_request_id`, `shown_hits` = how many of the detector's top 3 hits (catalog and other SPs' pending, the list the SP app shows) there were for the final submitted text, 0–3, `top_score` = the best hit's score or null, `confirmed_unique`. The detector runs on every submit for this, also a confirmed one. `shown_hits` is a stand-in for what the SP saw while typing (the app only knows that), and counts from deployment. |
 
 There is no rank on `booking.marketplace_created`, because the server never knows it.
 The rank is `sp_selected.sp_rank_in_sheet`. To tie a pick to its booking, match the

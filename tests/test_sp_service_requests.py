@@ -15,13 +15,14 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 import pytest
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.database import get_db
 from app.dependencies import get_redis
 from app.main import create_app
 from app.models.category import Category
+from app.models.marketplace_event import MarketplaceEvent
 from app.models.provider_profile import ProviderProfile
 from app.models.service import Service
 from app.models.service_request import ServiceRequest, ServiceRequestStatus
@@ -517,6 +518,13 @@ async def _committing_client(sessions, redis_client, detector=None):
 async def _cleanup(sessions, sp_ids, category_ids):
     async with sessions() as s:
         await s.execute(delete(ServiceRequest).where(ServiceRequest.sp_id.in_(sp_ids)))
+        # SVC-443: each committed submit also writes a service_request.submitted
+        # event, whose FKs would block the users delete.
+        await s.execute(
+            delete(MarketplaceEvent).where(
+                or_(MarketplaceEvent.sp_id.in_(sp_ids), MarketplaceEvent.user_id.in_(sp_ids))
+            )
+        )
         await s.execute(delete(ProviderProfile).where(ProviderProfile.user_id.in_(sp_ids)))
         await s.execute(delete(User).where(User.id.in_(sp_ids)))
         await s.execute(delete(Category).where(Category.id.in_(category_ids)))

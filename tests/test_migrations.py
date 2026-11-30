@@ -1499,13 +1499,18 @@ def test_svc_432_views_round_trip_and_refresh_on_a_fresh_db(scratch_db):
 
     from sqlalchemy.orm import sessionmaker
 
-    from app.analytics.views import CURRENT_VIEWS
+    from app.analytics.views import CURRENT_VIEWS, VIEWS_V1
     from app.tasks.analytics_tasks import refresh_analytics_views
 
     _alembic(scratch_db, "upgrade", BEFORE_SVC_432)
     assert _matviews(scratch_db) == {}
 
     _alembic(scratch_db, "upgrade", SVC_432)
+    assert set(_matviews(scratch_db)) == {v.name for v in VIEWS_V1}
+
+    # SVC-443 adds views in a later migration; the beat task refreshes all of
+    # CURRENT_VIEWS, so it runs at head.
+    _alembic(scratch_db, "upgrade", "head")
     views = _matviews(scratch_db)
     assert set(views) == {v.name for v in CURRENT_VIEWS}
     for name, (_, populated, indexes) in views.items():
@@ -1526,7 +1531,7 @@ def test_svc_432_views_round_trip_and_refresh_on_a_fresh_db(scratch_db):
     _alembic(scratch_db, "downgrade", BEFORE_SVC_432)
     assert _matviews(scratch_db) == {}
     _alembic(scratch_db, "upgrade", SVC_432)
-    assert set(_matviews(scratch_db)) == {v.name for v in CURRENT_VIEWS}
+    assert set(_matviews(scratch_db)) == {v.name for v in VIEWS_V1}
 
 
 def test_svc_432_migrated_views_match_create_all(scratch_db):
@@ -1549,6 +1554,37 @@ def test_svc_432_migrated_views_match_create_all(scratch_db):
         "create_all hook uses IF NOT EXISTS and keeps an old definition), or use "
         "a fresh test DB."
     )
+
+
+# --- SVC-443: service request analytics views ----------------------------------
+
+SVC_443 = "5c443a1b2d3e"
+BEFORE_SVC_443 = "1bcf8b1ed482"
+
+
+def test_svc_443_adds_only_its_views_and_round_trips(scratch_db):
+    """FAILURE CAUGHT: the SVC-443 migration drops or rebuilds the SVC-432 views
+    (their definitions change under a live dashboard), or its downgrade leaves
+    a view behind or takes an SVC-432 one with it."""
+    from app.analytics.views import VIEWS_SERVICE_REQUESTS_V1, VIEWS_V1
+
+    _alembic(scratch_db, "upgrade", BEFORE_SVC_443)
+    before = _matviews(scratch_db)
+    assert set(before) == {v.name for v in VIEWS_V1}
+
+    _alembic(scratch_db, "upgrade", SVC_443)
+    after = _matviews(scratch_db)
+    assert set(after) == {v.name for v in VIEWS_V1 + VIEWS_SERVICE_REQUESTS_V1}
+    assert {n: after[n] for n in before} == before
+    for v in VIEWS_SERVICE_REQUESTS_V1:
+        _, populated, indexes = after[v.name]
+        assert populated, v.name
+        assert any(i.startswith("CREATE UNIQUE INDEX") for i in indexes), v.name
+
+    _alembic(scratch_db, "downgrade", BEFORE_SVC_443)
+    assert _matviews(scratch_db) == before
+    _alembic(scratch_db, "upgrade", SVC_443)
+    assert set(_matviews(scratch_db)) == set(after)
 
 
 # --- SVC-433: support notes + bookings.dispatch_retried_at ---------------------------

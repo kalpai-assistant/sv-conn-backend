@@ -839,6 +839,7 @@ ROUTE_ROLES = {
     # admin_analytics.py (SVC-432): dashboards, read-only, support hidden
     ("GET", "/admin/analytics/overview"): ADMIN_OPS,
     ("GET", "/admin/analytics/supply"): ADMIN_OPS,
+    ("GET", "/admin/analytics/service-requests"): ADMIN_OPS,  # SVC-443
     # admin_support.py (SVC-433): the support console, every role reads and writes
     ("GET", "/admin/support/lookup"): ALL,
     ("GET", "/admin/support/customers/{user_id}"): ALL,

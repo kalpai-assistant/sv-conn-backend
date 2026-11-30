@@ -43,6 +43,7 @@ from app.models.sp_request_ban import SpRequestBan
 from app.schemas.catalog_similarity import SimilarityHitResponse
 from app.schemas.service_request import ServiceRequestSubmit, ServiceRequestSummary
 from app.services.catalog_similarity import CatalogSimilarityDetector
+from app.services.marketplace_events import record_server_event
 
 MAX_PENDING_REQUESTS = 5
 BAN_REJECTED_COUNT = 10
@@ -67,6 +68,8 @@ DUPLICATE_SCORE = 0.8
 # SIMILARITY_FETCH_LIMIT).
 DUPLICATE_FETCH_LIMIT = 50
 DUPLICATE_HITS_SHOWN = 3
+
+SUBMITTED_EVENT = "service_request.submitted"
 
 SERVICE_REQUEST_INVALID = "SERVICE_REQUEST_INVALID"
 SERVICE_REQUEST_LIKELY_DUPLICATE = "SERVICE_REQUEST_LIKELY_DUPLICATE"
@@ -164,7 +167,8 @@ class ServiceRequestService:
 
         In order, in the caller's transaction: lock + ban (423) + quota (429),
         then the category (422), then the duplicate check (409, skipped by
-        ``confirmed_unique``), then the insert. The SP row stays locked until
+        ``confirmed_unique``), then the insert and its
+        ``service_request.submitted`` event (SVC-443). The SP row stays locked until
         the caller commits, so parallel submits can't pass the quota together.
         The caller commits.
         """
@@ -176,14 +180,16 @@ class ServiceRequestService:
 
         await self._check_request_category(body.proposed_category_id)
 
+        # SVC-443: run the detector on every submit, also a confirmed one, so
+        # the submitted event can record what the SP app showed for this text.
+        hits = await detector.find_similar(
+            body.proposed_name,
+            body.proposed_description,
+            category_id=body.proposed_category_id,
+            limit=DUPLICATE_FETCH_LIMIT,
+            requesting_sp_id=sp_id,
+        )
         if not body.confirmed_unique:
-            hits = await detector.find_similar(
-                body.proposed_name,
-                body.proposed_description,
-                category_id=body.proposed_category_id,
-                limit=DUPLICATE_FETCH_LIMIT,
-                requesting_sp_id=sp_id,
-            )
             duplicates = [h for h in hits if h.source == "catalog" and h.score >= DUPLICATE_SCORE][
                 :DUPLICATE_HITS_SHOWN
             ]
@@ -204,6 +210,21 @@ class ServiceRequestService:
         self.db.add(request)
         await self.db.flush()
         await self.db.refresh(request)
+        # SVC-443: the similarity hit rate's data. The detector sorts every hit
+        # and the SP app shows its top 3, so the first 3 here are what it showed
+        # for the final text. Same transaction: a rolled-back submit leaves none.
+        await record_server_event(
+            self.db,
+            SUBMITTED_EVENT,
+            sp_id=sp_id,
+            user_id=sp_id,
+            payload={
+                "service_request_id": str(request.id),
+                "shown_hits": len(hits[:DUPLICATE_HITS_SHOWN]),
+                "top_score": hits[0].score if hits else None,
+                "confirmed_unique": body.confirmed_unique,
+            },
+        )
         return request
 
     async def pending_summary(self, sp_id: uuid.UUID) -> ServiceRequestSummary:

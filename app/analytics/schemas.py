@@ -147,3 +147,52 @@ class SupplyResponse(BaseModel):
     supply_gap: SupplyGap
     prices: list[CategoryPrices]
     time_to_accept: list[AcceptWeek]
+
+
+# --- Service requests (SVC-443) ---------------------------------------------
+# Requests from deleted SP accounts are left out of every number. Hours are
+# created_at -> resolved_at; weekly approval and hours bucket by the IST week of
+# resolved_at, volume by created_at, the hit rate by the submit event's week.
+
+
+class PendingRequests(BaseModel):
+    current: int  # pending at as_of; equals the admin queue's Pending count
+    thirty_days_ago: int  # pending at as_of - 30 days
+    change: int  # current - thirty_days_ago
+
+
+class ServiceRequestCounts(BaseModel):
+    created: int
+    resolved: int
+    approved: int
+    rejected_with_reason: int
+    rejected_with_recommendation: int
+    # approved / resolved; null with no resolutions.
+    approval_rate: float | None
+    # Percentiles of the requests' own resolution times; null with none.
+    p50_hours: float | None
+    p90_hours: float | None
+    # service_request.submitted events, and those whose top 3 had a hit.
+    submitted: int
+    with_hits: int
+    hit_rate: float | None  # with_hits / submitted
+
+
+class ServiceRequestWeek(ServiceRequestCounts):
+    week_start: date
+
+
+class RequestedCategory(BaseModel):
+    category_id: UUID
+    name: str
+    parent_name: str | None  # the level-1 tile; null when the category is one
+    count: int
+
+
+class ServiceRequestsResponse(BaseModel):
+    as_of: datetime
+    pending: PendingRequests
+    totals: ServiceRequestCounts  # the whole window
+    weekly: list[ServiceRequestWeek]
+    top_categories: list[RequestedCategory]  # created in the window, top 10
+    spam_flagged_sps: int  # SPs with an uncleared ban past as_of
