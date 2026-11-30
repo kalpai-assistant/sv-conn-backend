@@ -829,6 +829,7 @@ ROUTE_ROLES = {
     ("GET", "/admin/service-requests/service-search"): ADMIN_OPS,
     ("POST", "/admin/service-requests/{request_id}/reject"): ADMIN_OPS,
     ("POST", "/admin/service-requests/{request_id}/reject-with-recommendation"): ADMIN_OPS,
+    ("POST", "/admin/service-requests/{request_id}/approve"): ADMIN_OPS,
     # admin_disputes.py (SVC-431): support writes too, its refunds capped
     ("GET", "/admin/disputes"): ALL,
     ("GET", "/admin/disputes/bookings/{booking_id}"): ALL,

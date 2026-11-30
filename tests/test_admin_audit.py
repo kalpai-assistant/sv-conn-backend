@@ -182,6 +182,9 @@ class Case:
     # For a create whose response isn't the created row (a variant create
     # returns its service): picks the target id out of the response body.
     target_from: Callable[[dict], str] | None = None
+    # Other actions the same request writes, each with its own case (approve
+    # also writes service.create). Every other route writes exactly one row.
+    also_writes: tuple[str, ...] = ()
 
 
 async def _deactivate(db) -> Case:
@@ -954,6 +957,29 @@ async def _service_request_reject(db) -> Case:
     )
 
 
+async def _service_request_approve(db) -> Case:
+    sp, category, request = await _pending_service_request(db)
+    return Case(
+        url=f"{A}/service-requests/{request.id}/approve",
+        body={
+            "name": f"Window cleaning {uuid.uuid4().hex[:8]}",
+            "category_id": str(category.id),
+            "price_unit": "PER_VISIT",
+            "base_price": 299,
+            "duration_minutes": 60,
+            "commission_pct": 30,
+        },
+        action="service_request.approve",
+        target_type="service_request",
+        target_id=request.id,
+        sp_user_id=sp.id,
+        before={"status": "PENDING", "created_service_id": None},
+        after={"status": "APPROVED"},
+        details={"commission_pct": 30.0, "sp_added": True, "sp_kyc_status": "pending"},
+        also_writes=("service.create",),
+    )
+
+
 async def _service_request_recommend(db) -> Case:
     sp, category, request = await _pending_service_request(db)
     service = Service(category_id=category.id, name="Window cleaning", base_price=Decimal("499"))
@@ -1039,6 +1065,7 @@ AUDITED_WRITE_ROUTES = {
         "POST",
         "/admin/service-requests/{request_id}/reject-with-recommendation",
     ): _service_request_recommend,
+    ("POST", "/admin/service-requests/{request_id}/approve"): _service_request_approve,
 }
 
 
@@ -1054,7 +1081,7 @@ def test_every_admin_write_route_has_an_audit_case():
             if is_admin or path.startswith("/services"):
                 found.add((method, path))
     assert found == set(AUDITED_WRITE_ROUTES)
-    assert len(found) == 44
+    assert len(found) == 45
 
 
 @pytest.fixture
@@ -1105,7 +1132,9 @@ async def test_write_route_writes_exactly_one_correct_row(
     r = await client.request(method, case.url, headers=_headers(admin), **kwargs)
     assert r.status_code == case.status, r.text
 
-    [row] = await _rows(db_session, admin_user_id=admin.id)
+    rows = await _rows(db_session, admin_user_id=admin.id)
+    assert sorted(r.action for r in rows if r.action != case.action) == sorted(case.also_writes)
+    [row] = [r for r in rows if r.action == case.action]
     if case.target_from is not None:
         target_id = case.target_from(r.json())
     else:

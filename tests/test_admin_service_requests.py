@@ -337,6 +337,8 @@ async def test_detail_splits_similar_hits_by_source_with_prices_and_sp_names(cli
         "business_name": "Rakesh Services",
         "name": "SP Person",
         "phone": requester.phone,
+        "kyc_status": "pending",
+        "is_active": True,
     }
     services = body["similar_services"]
     assert [s["service_id"] for s in services] == [str(exact.id), str(close.id)]

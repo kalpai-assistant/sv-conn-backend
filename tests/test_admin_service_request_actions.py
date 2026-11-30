@@ -382,6 +382,7 @@ async def test_audit_row_names_the_request_sp_and_both_states(client, db_session
         "status": "PENDING",
         "rejection_reason": None,
         "recommended_service_id": None,
+        "created_service_id": None,
         "resolved_by": None,
         "resolved_at": None,
     }

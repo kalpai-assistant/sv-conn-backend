@@ -1,5 +1,5 @@
 """SVC-440: the admin service request review queue (/admin/service-requests),
-and SVC-442's two rejects and the picker's catalog search.
+SVC-442's two rejects and the picker's catalog search, and SVC-441's approve.
 
 Money goes out as JSON numbers, never Decimal strings. ``status`` is
 the stored value (``PENDING``, ``APPROVED``, ``REJECTED_WITH_REASON``,
@@ -9,11 +9,13 @@ groups instead, where ``rejected`` means both rejected kinds.
 
 import uuid
 from datetime import datetime
+from decimal import Decimal
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, StringConstraints
+from pydantic import BaseModel, ConfigDict, StringConstraints
 
 from app.models.price_unit import PriceUnit
+from app.models.provider_profile import KYCStatus
 from app.models.service_request import ServiceRequestStatus
 
 ServiceRequestFilter = Literal["pending", "approved", "rejected", "all"]
@@ -42,6 +44,12 @@ class AdminServiceRequestSp(BaseModel):
     business_name: str | None
     name: str | None
     phone: str
+    # SVC-441: approve adds the service to the SP whatever their KYC; they get
+    # bookings only once verified.
+    kyc_status: KYCStatus
+    # False when the account is deactivated (users.is_active) or deleted
+    # (users.deleted_at): approve then adds nothing to them.
+    is_active: bool
 
 
 class AdminSimilarService(BaseModel):
@@ -98,6 +106,27 @@ class ServiceRequestRejectBody(BaseModel):
 
 class ServiceRequestRecommendBody(BaseModel):
     recommended_service_id: uuid.UUID
+
+
+class ServiceRequestApproveBody(BaseModel):
+    """SVC-441: the service as the admin approves it. Every field but
+    ``commission_pct`` goes through the catalog's own create rules
+    (``AdminServiceCreate``). ``min_qty`` is for PER_SQFT / PER_HOUR only.
+    ``commission_pct`` is the platform's percent of ``base_price`` on the new
+    Standard variant (0 ≤ pct < 100, 2 dp). Duration and percent are required:
+    no server default on money. No ``is_sensitive`` (the service follows its
+    category) and no ``icon_key``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    description: str | None = None
+    category_id: uuid.UUID
+    price_unit: str
+    base_price: Decimal
+    duration_minutes: int
+    min_qty: int | None = None
+    commission_pct: Decimal
 
 
 class AdminServiceSearchHit(BaseModel):
