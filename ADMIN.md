@@ -81,7 +81,7 @@ this table and fails if a new `/admin` route isn't in it.
 | Roles | Routes |
 |---|---|
 | admin, ops, support | `GET /admin/providers/kyc/pending`, `/providers/kyc/pending/count`, `/providers/{id}/kyc`, `/pros/{id}/kyc`, `/bookings`, `/bookings/{id}`, `/bookings/{id}/timeline`, `/providers`, `/providers/{id}`, `/providers/{id}/team`, `/providers/{id}/invites`, `/pros`, `/pros/{id}`, `/actions`, `/providers/pending-settlements`, `/providers/{id}/payouts`, `/providers/{id}/payout-bookings`, `/payouts/providers`, `/payouts/export.csv`, `/pricing/categories`, `/pricing/config`, `/coupons`, `/coupons/{code}`, `/catalog`, `/catalog/categories/{id}`, `/catalog/services/{id}`, `/disputes`, `/disputes/bookings/{id}`, `/service-requests`, `/service-requests/count`, `/service-requests/{id}` (SVC-440); `POST /admin/disputes`, `/disputes/{id}/review`, `/disputes/{id}/resolve` (SVC-431; support's refunds are capped); the support console (SVC-433): `GET /admin/support/lookup`, `/support/customers/{id}`, `/bookings/{id}/notes`, `/bookings/{id}/eligible-pros`; `POST /admin/bookings/{id}/notes`, `/bookings/{id}/contacted`, `/bookings/{id}/retry-dispatch`, `/bookings/{id}/reassign-pro` |
-| admin, ops | `POST /admin/providers/{id}/kyc/verify` + `reject`, `POST /admin/pros/{id}/kyc/verify` + `reject`, `POST /admin/bookings/{id}/cancel`, `POST /admin/providers/{id}/payout` + `requeue-failed`, `POST /admin/pros/{id}/force-remove` + `reassign` (team edits, SVC-427), `POST /services`, `PATCH` + `DELETE /services/{id}`, `PATCH /admin/pricing/categories/{id}` + `/pricing/config/{key}` (SVC-428), `POST /admin/coupons`, `PATCH /admin/coupons/{code}`, `POST /admin/coupons/{code}/deactivate` + `activate` (SVC-429), `POST /admin/catalog/categories` + `/catalog/services`, `PATCH /admin/catalog/categories/{id}` + `/catalog/services/{id}`, `POST .../deactivate` + `activate` on both (SVC-430), `POST /admin/catalog/services/{id}/variants`, `PATCH .../variants/{id}`, `POST .../variants/{id}/deactivate` + `activate`, `GET .../variants/{id}/price-impact` (SVC-481), `GET /admin/analytics/overview` + `/analytics/supply` (read-only dashboards, SVC-432), `GET /admin/service-requests/service-search`, `POST /admin/service-requests/{id}/reject` + `reject-with-recommendation` (SVC-442) |
+| admin, ops | `POST /admin/providers/{id}/kyc/verify` + `reject`, `POST /admin/pros/{id}/kyc/verify` + `reject`, `POST /admin/bookings/{id}/cancel`, `POST /admin/providers/{id}/payout` + `requeue-failed`, `POST /admin/pros/{id}/force-remove` + `reassign` (team edits, SVC-427), `POST /services`, `PATCH` + `DELETE /services/{id}`, `PATCH /admin/pricing/categories/{id}` + `/pricing/config/{key}` (SVC-428), `POST /admin/coupons`, `PATCH /admin/coupons/{code}`, `POST /admin/coupons/{code}/deactivate` + `activate` (SVC-429), `POST /admin/catalog/categories` + `/catalog/services`, `PATCH /admin/catalog/categories/{id}` + `/catalog/services/{id}`, `POST .../deactivate` + `activate` on both (SVC-430), `POST /admin/catalog/services/{id}/variants`, `PATCH .../variants/{id}`, `POST .../variants/{id}/deactivate` + `activate`, `GET .../variants/{id}/price-impact` (SVC-481), `GET /admin/analytics/overview` + `/analytics/supply` (read-only dashboards, SVC-432), `GET /admin/service-requests/service-search`, `POST /admin/service-requests/{id}/reject` + `reject-with-recommendation` (SVC-442), `POST /admin/service-requests/{id}/approve` (SVC-441) |
 | admin, support | `GET /admin/users` |
 | admin | `GET /admin/audit`, `/audit/filters`, `PATCH /admin/users/{id}/deactivate`, `POST /admin/providers/{id}/payout/requeue-reversed` (a reversal is a compliance signal, SVC-426), `POST /admin/app-versions/{platform}/release` (also the CI token) |
 
@@ -262,9 +262,9 @@ detail. Rules live in `app/services/admin_variant_service.py`.
 ## Service requests (SVC-440)
 
 The review queue for SPs' proposed catalog services (`service_requests`, SVC-436).
-Every role reads. The two rejects and the picker's catalog search (SVC-442) are
-admin + ops only, and support gets 403, so the console shows support a read-only
-line. Approve (SVC-441) isn't a route yet.
+Every role reads. The two rejects and the picker's catalog search (SVC-442) and
+approve (SVC-441) are admin + ops only, and support gets 403, so the console shows
+support a read-only line.
 
 `GET /admin/service-requests` lists requests and `GET /admin/service-requests/count`
 returns `{"count": n}`, how many rows the list has across all pages. Both read
@@ -300,7 +300,8 @@ nothing on an SP stores one.
  "proposed_price": 299.0, "proposed_price_unit": "PER_VISIT",
  "category_id": "…", "category_name": "Cleaning", "created_at": "…",
  "sp": {"user_id": "…", "display_name": "Rakesh Services",
-        "business_name": "Rakesh Services", "name": "Rakesh", "phone": "+9198…"},
+        "business_name": "Rakesh Services", "name": "Rakesh", "phone": "+9198…",
+        "kyc_status": "submitted", "is_active": true},
  "rejection_reason": null, "recommended_service_id": null,
  "recommended_service_name": null, "created_service_id": null,
  "created_service_name": null, "resolved_at": null,
@@ -324,6 +325,10 @@ nothing on an SP stores one.
   hold fewer than 5. The other SP's name is shown here (admins may see it); the SP-side
   `/catalog/similarity` never returns it.
 - `resolved_by` isn't returned.
+- `sp.kyc_status` is the SP's KYC: `pending` (no docs yet), `submitted` (waiting for
+  review), `verified` or `rejected`. `sp.is_active` is false when the account is
+  deactivated (`users.is_active`) or deleted (`users.deleted_at`). Approve reads the
+  same two facts (SVC-441).
 
 ### Rejecting (SVC-442)
 
@@ -347,9 +352,59 @@ no second fetch.
 - **Audit:** target type `service_request`, target id the request; actions
   `service_request.reject` (reason = the reason) and `service_request.reject_recommend` (no reason);
   `sp_user_id` = the SP; before/after hold `status`, `rejection_reason`,
-  `recommended_service_id`, `resolved_by`, `resolved_at`. `details` is
+  `recommended_service_id`, `created_service_id`, `resolved_by`, `resolved_at`. `details` is
   `{"ban": {"banned_until", "reason"}}` when the spam check banned (or extended a
   ban), else `{}`.
+- **No push yet.** SVC-439 adds the SP's notification for every resolution.
+
+### Approving (SVC-441)
+
+`POST /admin/service-requests/{id}/approve` creates the catalog service and resolves
+the request. Body (any other field, `is_sensitive` and `icon_key` included, is a 422):
+
+```json
+{"name": "Window cleaning", "description": "Clean indoor and outdoor windows…",
+ "category_id": "…", "price_unit": "PER_VISIT", "base_price": 299,
+ "duration_minutes": 60, "min_qty": null, "commission_pct": 30}
+```
+
+`name`, `category_id`, `price_unit`, `base_price`, `duration_minutes` and
+`commission_pct` are required; `description` and `min_qty` are optional. Returns 200
+with the updated detail (`status` `APPROVED`, `created_service_id` +
+`created_service_name` filled, `resolved_at` set, both similar lists `[]`).
+
+- **The service** goes through the catalog's own create (`POST /admin/catalog/services`
+  rules): name 3–200 characters, unique in its category (case-insensitive); an active
+  category with no sub-categories; `base_price` > 0, at most 1000000, 2 dp; duration
+  15–480 minutes; `min_qty` required for `PER_SQFT` / `PER_HOUR` and refused for the
+  others. It is active, with no icon, and takes its category's sensitivity (change that
+  in Pricing config). It gets one variant, "Standard", at `base_price`.
+- **Commission:** the Standard variant's split is `commission_pct` of `base_price`,
+  rounded half up to paise, and the SP gets the rest, so the two add up to the price
+  (`split_at_pct`, the variant editor's rule: 0 ≤ pct < 100, 2 dp). The console
+  defaults to 30. Raising it later needs 14 days' notice (SVC-486); lowering it
+  applies at once. The catalog's own create keeps `PLATFORM_COMMISSION_PERCENT`.
+- **The proposing SP** gets the service in their services (`provider_services`)
+  whatever their KYC, an exception to subscribe's verified-only rule: bookings and
+  offers still reach only verified SPs. A deactivated or deleted account gets nothing
+  added; the service is still created. No price row is created: the SP's price for it
+  stays off until they set one in the SP app.
+- **Errors, in this order:** 404 `SERVICE_REQUEST_NOT_FOUND`; 409
+  `SERVICE_REQUEST_NOT_PENDING` with `details: {"status": "<current>"}`; 422
+  `CATALOG_INVALID` with `details.field` (`commission_pct` first, then the catalog
+  create's own fields: `name`, `description`, `base_price`, `duration_minutes`,
+  `price_unit`, `min_qty`, `category_id`); 409 `CATALOG_NAME_TAKEN` (`details.field`
+  `name`). A refused call writes nothing: no service, no variant, no SP row, no audit
+  row, and the request stays `PENDING`.
+- **One transaction:** the request row is locked, the service and its variant are
+  created (the category row is locked), the split is set, the SP row added, the
+  request resolved (`resolved_by` = the admin, `resolved_at` = Postgres `now()`), then
+  the audit rows, then the commit. No spam check: it counts rejections only.
+- **Audit:** two rows. `service.create` (the catalog create's own, target the service)
+  and `service_request.approve`: target type `service_request`, target id the request,
+  `sp_user_id` = the SP, before/after as for the rejects plus `created_service_id`,
+  `details` `{"service_id", "commission_pct" (a number), "sp_added" (bool),
+  "sp_kyc_status"}`.
 - **No push yet.** SVC-439 adds the SP's notification for every resolution.
 
 `GET /admin/service-requests/service-search?q=window&limit=20` is the recommend

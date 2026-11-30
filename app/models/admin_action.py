@@ -53,6 +53,7 @@ ADMIN_ACTIONS = (
     "commission_change.cancel",
     "service_request.reject",
     "service_request.reject_recommend",
+    "service_request.approve",
 )
 ADMIN_ACTION_TARGET_TYPES = (
     "user",

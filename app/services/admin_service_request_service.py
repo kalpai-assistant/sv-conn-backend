@@ -1,5 +1,6 @@
 """The admin service request review queue (SVC-440). Read-only; the SVC-442
-rejects live in ``admin_service_request_actions.py`` and share these exceptions.
+rejects and SVC-441's approve live in ``admin_service_request_actions.py`` and
+share these exceptions.
 
 One list and one count that can't disagree, since both read through
 ``_rows``. Like the KYC queue, a request whose SP account is deleted
@@ -88,6 +89,13 @@ SP_DISPLAY_NAME = func.coalesce(
     func.nullif(User.name, ""),
     User.phone,
 )
+
+
+def sp_account_active(is_active: bool | None, deleted_at) -> bool:
+    """SVC-441: whether approve adds the service to the SP. A deactivated or
+    deleted account gets nothing; the detail shows the same answer."""
+    return bool(is_active) and deleted_at is None
+
 
 _RecommendedService = aliased(Service)
 _CreatedService = aliased(Service)
@@ -184,6 +192,9 @@ class AdminServiceRequestService:
                 SP_DISPLAY_NAME,
                 _RecommendedService.name,
                 _CreatedService.name,
+                ProviderProfile.kyc_status,
+                User.is_active,
+                User.deleted_at,
             )
             .select_from(ServiceRequest)
             .join(ProviderProfile, ProviderProfile.user_id == ServiceRequest.sp_id)
@@ -208,6 +219,9 @@ class AdminServiceRequestService:
             display_name,
             recommended_name,
             created_name,
+            kyc_status,
+            user_active,
+            deleted_at,
         ) = found
 
         similar_services: list[AdminSimilarService] = []
@@ -231,6 +245,8 @@ class AdminServiceRequestService:
                 business_name=business_name,
                 name=user_name,
                 phone=phone,
+                kyc_status=kyc_status,
+                is_active=sp_account_active(user_active, deleted_at),
             ),
             rejection_reason=request.rejection_reason,
             recommended_service_id=request.recommended_service_id,

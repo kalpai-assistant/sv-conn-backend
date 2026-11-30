@@ -1,8 +1,8 @@
 """SVC-440: the admin service request review queue. Roles and contract in ADMIN.md.
 
-Every role reads the queue. The SVC-442 rejects and the picker's catalog search
-are admin + ops only, on top of the router's three roles, so support gets 403.
-Approve (SVC-441) isn't a route yet.
+Every role reads the queue. The SVC-442 rejects, SVC-441's approve and the
+picker's catalog search are admin + ops only, on top of the router's three roles,
+so support gets 403.
 """
 
 import uuid
@@ -18,6 +18,7 @@ from app.schemas.admin_service_request import (
     AdminServiceRequestDetail,
     AdminServiceRequestRow,
     AdminServiceSearchHit,
+    ServiceRequestApproveBody,
     ServiceRequestFilter,
     ServiceRequestRecommendBody,
     ServiceRequestRejectBody,
@@ -121,5 +122,24 @@ async def reject_service_request_with_recommendation(
     await AdminServiceRequestActions(db).reject_with_recommendation(
         audit_actor(request, admin), request_id, body.recommended_service_id
     )
+    await db.commit()
+    return await AdminServiceRequestService(db).detail(request_id, detector)
+
+
+@router.post("/{request_id}/approve", response_model=AdminServiceRequestDetail)
+async def approve_service_request(
+    request_id: uuid.UUID,
+    body: ServiceRequestApproveBody,
+    request: Request,
+    admin: User = Depends(require_roles("admin", "ops")),
+    db: AsyncSession = Depends(get_db),
+    detector: CatalogSimilarityDetector = Depends(get_similarity_detector),
+):
+    """Approve a PENDING request: create the catalog service and its Standard
+    variant at ``commission_pct``, add it to the proposing SP (unless their
+    account is deactivated or deleted), resolve the request. Returns the updated
+    detail. 404 ``SERVICE_REQUEST_NOT_FOUND``, 409 ``SERVICE_REQUEST_NOT_PENDING``,
+    422 ``CATALOG_INVALID`` (``details.field``), 409 ``CATALOG_NAME_TAKEN``."""
+    await AdminServiceRequestActions(db).approve(audit_actor(request, admin), request_id, body)
     await db.commit()
     return await AdminServiceRequestService(db).detail(request_id, detector)
