@@ -1,5 +1,9 @@
 """SVC-436: the quota and spam-ban rules for SP service requests.
 
+SVC-438 adds ``submit`` (the SP app's ``POST /providers/me/service-requests``,
+which calls ``can_sp_submit_request``) and ``pending_summary`` (a lock-free read
+for the form's states).
+
 Two helpers, both called by later stories, never by a route directly:
 
 * ``can_sp_submit_request``: SA3 calls it before inserting a request. SA3 maps
@@ -23,16 +27,22 @@ time, so every comparison and the new ``banned_until`` use one clock.
 """
 
 import uuid
+from dataclasses import asdict
 from datetime import datetime, timedelta
 from typing import NamedTuple
 
+from fastapi import status
 from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.exceptions import ProviderNotFound
+from app.exceptions import AppException, ProviderNotFound
+from app.models.category import Category
 from app.models.provider_profile import ProviderProfile
 from app.models.service_request import REJECTED_STATUSES, ServiceRequest, ServiceRequestStatus
 from app.models.sp_request_ban import SpRequestBan
+from app.schemas.catalog_similarity import SimilarityHitResponse
+from app.schemas.service_request import ServiceRequestSubmit, ServiceRequestSummary
+from app.services.catalog_similarity import CatalogSimilarityDetector
 
 MAX_PENDING_REQUESTS = 5
 BAN_REJECTED_COUNT = 10
@@ -47,6 +57,61 @@ SP_REQUEST_BANNED = "SP_REQUEST_BANNED"
 REQUEST_QUOTA_EXCEEDED = "REQUEST_QUOTA_EXCEEDED"
 
 _REJECTED = [s.value for s in REJECTED_STATUSES]
+
+# SVC-438: submit refuses a catalog service this close, unless the SP confirmed
+# "mine is different". Much stricter than the detector's inline 0.3 / 0.4.
+DUPLICATE_SCORE = 0.8
+# The duplicate check asks the detector for this many hits before keeping the
+# catalog ones, so other SPs' pending requests can't crowd a catalog hit out of
+# the top 5. similarity() scans every row anyway (same idea as SVC-440's
+# SIMILARITY_FETCH_LIMIT).
+DUPLICATE_FETCH_LIMIT = 50
+DUPLICATE_HITS_SHOWN = 3
+
+SERVICE_REQUEST_INVALID = "SERVICE_REQUEST_INVALID"
+SERVICE_REQUEST_LIKELY_DUPLICATE = "SERVICE_REQUEST_LIKELY_DUPLICATE"
+
+
+class ServiceRequestBanned(AppException):
+    def __init__(self, banned_until: datetime):
+        super().__init__(
+            "You're temporarily blocked from new service requests",
+            status_code=status.HTTP_423_LOCKED,
+            code=SP_REQUEST_BANNED,
+            details={"banned_until": banned_until.isoformat()},
+        )
+
+
+class ServiceRequestQuotaExceeded(AppException):
+    """429 like the rate limiter; a client tells them apart by ``code``."""
+
+    def __init__(self):
+        super().__init__(
+            f"You have {MAX_PENDING_REQUESTS} pending requests",
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            code=REQUEST_QUOTA_EXCEEDED,
+            details={"max_pending": MAX_PENDING_REQUESTS},
+        )
+
+
+class ServiceRequestInvalid(AppException):
+    def __init__(self, field: str, message: str):
+        super().__init__(
+            message,
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            code=SERVICE_REQUEST_INVALID,
+            details={"field": field},
+        )
+
+
+class ServiceRequestLikelyDuplicate(AppException):
+    def __init__(self, hits: list[dict]):
+        super().__init__(
+            "Looks like this service might already exist",
+            status_code=status.HTTP_409_CONFLICT,
+            code=SERVICE_REQUEST_LIKELY_DUPLICATE,
+            details={"hits": hits},
+        )
 
 
 class SubmitCheck(NamedTuple):
@@ -88,6 +153,102 @@ class ServiceRequestService:
         if pending >= MAX_PENDING_REQUESTS:
             return SubmitCheck(False, REQUEST_QUOTA_EXCEEDED)
         return SubmitCheck(True, None)
+
+    async def submit(
+        self,
+        sp_id: uuid.UUID,
+        body: ServiceRequestSubmit,
+        detector: CatalogSimilarityDetector,
+    ) -> ServiceRequest:
+        """SVC-438: file a PENDING request for this SP, or raise.
+
+        In order, in the caller's transaction: lock + ban (423) + quota (429),
+        then the category (422), then the duplicate check (409, skipped by
+        ``confirmed_unique``), then the insert. The SP row stays locked until
+        the caller commits, so parallel submits can't pass the quota together.
+        The caller commits.
+        """
+        check = await self.can_sp_submit_request(sp_id)
+        if check.reason == SP_REQUEST_BANNED:
+            raise ServiceRequestBanned(check.banned_until)
+        if not check.allowed:
+            raise ServiceRequestQuotaExceeded()
+
+        await self._check_request_category(body.proposed_category_id)
+
+        if not body.confirmed_unique:
+            hits = await detector.find_similar(
+                body.proposed_name,
+                body.proposed_description,
+                category_id=body.proposed_category_id,
+                limit=DUPLICATE_FETCH_LIMIT,
+                requesting_sp_id=sp_id,
+            )
+            duplicates = [h for h in hits if h.source == "catalog" and h.score >= DUPLICATE_SCORE][
+                :DUPLICATE_HITS_SHOWN
+            ]
+            if duplicates:
+                raise ServiceRequestLikelyDuplicate(
+                    [SimilarityHitResponse(**asdict(h)).model_dump(mode="json") for h in duplicates]
+                )
+
+        request = ServiceRequest(
+            sp_id=sp_id,
+            proposed_name=body.proposed_name,
+            proposed_description=body.proposed_description,
+            proposed_category_id=body.proposed_category_id,
+            proposed_price=body.proposed_price,
+            proposed_price_unit=body.proposed_price_unit.value,
+            status=ServiceRequestStatus.PENDING.value,
+        )
+        self.db.add(request)
+        await self.db.flush()
+        await self.db.refresh(request)
+        return request
+
+    async def pending_summary(self, sp_id: uuid.UUID) -> ServiceRequestSummary:
+        """SVC-438: pending count, the limit and any active ban, for the SP
+        app's form states. A plain read: takes no lock, so it never queues
+        behind a submit. Raises ``ProviderNotFound`` if ``sp_id`` is not an SP.
+        """
+        exists = await self.db.scalar(
+            select(ProviderProfile.id).where(ProviderProfile.user_id == sp_id)
+        )
+        if exists is None:
+            raise ProviderNotFound(sp_id)
+        now = await self._now()
+        pending = await self.db.scalar(
+            select(func.count())
+            .select_from(ServiceRequest)
+            .where(
+                ServiceRequest.sp_id == sp_id,
+                ServiceRequest.status == ServiceRequestStatus.PENDING.value,
+            )
+        )
+        return ServiceRequestSummary(
+            pending_count=pending,
+            max_pending=MAX_PENDING_REQUESTS,
+            banned_until=await self._active_ban_until(sp_id, now),
+        )
+
+    async def _check_request_category(self, category_id: uuid.UUID) -> None:
+        """A request may name ``category_id``: it exists, is active and has no
+        sub-categories, the rule SVC-441 creates the service under
+        (``AdminCatalogService._check_service_category``: any child counts).
+        A plain read; the admin's create re-checks under its own lock."""
+        field = "proposed_category_id"
+        is_active = await self.db.scalar(
+            select(Category.is_active).where(Category.id == category_id)
+        )
+        if is_active is None:
+            raise ServiceRequestInvalid(field, "No such category")
+        if not is_active:
+            raise ServiceRequestInvalid(field, "That category is inactive")
+        has_children = await self.db.scalar(
+            select(select(Category.id).where(Category.parent_id == category_id).exists())
+        )
+        if has_children:
+            raise ServiceRequestInvalid(field, "That category has sub-categories; pick one of them")
 
     async def trigger_spam_check_on_rejection(self, sp_id: uuid.UUID) -> SpRequestBan | None:
         """Re-check the SP's record after a rejection was written, and ban the SP

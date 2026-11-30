@@ -9,6 +9,7 @@ from app.database import get_db
 from app.dependencies import get_current_user, get_redis, require_role
 from app.exceptions import AppException
 from app.models.user import User
+from app.routers.catalog import get_similarity_detector
 from app.schemas.booking import BookingOfferResponse
 from app.schemas.market_insights import MarketInsightsResponse
 from app.schemas.provider import (
@@ -26,6 +27,11 @@ from app.schemas.provider import (
     ProviderServiceSubscriptionResponse,
     ProviderStatusUpdate,
 )
+from app.schemas.service_request import (
+    ServiceRequestSubmit,
+    ServiceRequestSummary,
+    SpServiceRequestResponse,
+)
 from app.schemas.sp_pricing import SpPriceUpdate, SpPricingResponse, SpVariantPricingUpdateResponse
 from app.schemas.team import (
     AcceptInviteRequest,
@@ -37,9 +43,11 @@ from app.schemas.team import (
     TeamInviteResponse,
 )
 from app.services.booking_service import BookingService
+from app.services.catalog_similarity import CatalogSimilarityDetector
 from app.services.market_insights_service import MarketInsightsService
 from app.services.payout_service import PayoutService
 from app.services.provider_service import ProviderService
+from app.services.service_request_service import ServiceRequestService
 from app.services.sp_pricing_service import SpPricingService
 from app.services.team_service import TeamService
 from app.utils.rate_limiter import rate_limit
@@ -370,6 +378,54 @@ async def unsubscribe_from_service(
     db: AsyncSession = Depends(get_db),
 ):
     await ProviderService(db).unsubscribe_from_service(current_user.id, service_id)
+
+
+# ---------------------------------------------------------------------------
+# Service requests: an SP proposes a new catalog service (SVC-438)
+# ---------------------------------------------------------------------------
+
+# 20 / SP / hour. The quota caps inserts at 5 pending, but a 409 round trip
+# (one trigram scan) isn't capped by it. This 429 carries no ``code``; the
+# quota's 429 says REQUEST_QUOTA_EXCEEDED.
+service_request_submit_rate_limit = rate_limit(
+    "service_request_submit", max_requests=20, window_seconds=3600
+)
+
+
+@router.post(
+    "/me/service-requests",
+    status_code=status.HTTP_201_CREATED,
+    response_model=SpServiceRequestResponse,
+    # Role check first, so a non-SP is refused before the limit counts the call.
+    dependencies=[
+        Depends(require_role("provider")),
+        Depends(service_request_submit_rate_limit),
+    ],
+)
+async def submit_service_request(
+    body: ServiceRequestSubmit,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    detector: CatalogSimilarityDetector = Depends(get_similarity_detector),
+):
+    """Propose a new service. 423 ``SP_REQUEST_BANNED`` (``details.banned_until``),
+    429 ``REQUEST_QUOTA_EXCEEDED``, 422 ``SERVICE_REQUEST_INVALID``
+    (``details.field``), 409 ``SERVICE_REQUEST_LIKELY_DUPLICATE`` (``details.hits``;
+    resend with ``confirmed_unique: true`` to skip only that check)."""
+    request = await ServiceRequestService(db).submit(current_user.id, body, detector)
+    # Commit before answering, so a 201 means the row exists. This also ends
+    # the SP row lock that can_sp_submit_request took.
+    await db.commit()
+    return request
+
+
+@router.get("/me/service-requests/summary", response_model=ServiceRequestSummary)
+async def service_request_summary(
+    current_user: User = Depends(require_role("provider")),
+    db: AsyncSession = Depends(get_db),
+):
+    """Pending count, the limit and an active ban's end, for the form's states."""
+    return await ServiceRequestService(db).pending_summary(current_user.id)
 
 
 # ---------------------------------------------------------------------------
