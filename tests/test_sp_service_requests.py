@@ -438,7 +438,13 @@ async def test_summary_counts_only_callers_pending(client, db_session, auth_head
     r = await client.get(SUMMARY, headers=auth_headers(str(sp.id), "provider"))
 
     assert r.status_code == 200, r.text
-    assert r.json() == {"pending_count": 3, "max_pending": 5, "banned_until": None}
+    assert r.json() == {
+        "pending_count": 3,
+        "max_pending": 5,
+        "banned_until": None,
+        # SVC-439: the resolved row is unseen.
+        "unseen_resolved_count": 1,
+    }
 
 
 async def test_summary_banned_until_set_while_active_null_after_it_ends(

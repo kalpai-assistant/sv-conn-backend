@@ -91,6 +91,12 @@ class ServiceRequest(Base):
     created_service_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("services.id"), nullable=True
     )
+    # SVC-439: the SP's own marks, set from the SP app's tracker. Seen drives the
+    # unseen badge; dismissed (7 days on) and adopted read as archived. None of
+    # them changes ``status``, so SVC-443's metrics stay right.
+    sp_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    sp_dismissed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    adopted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )

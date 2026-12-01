@@ -28,8 +28,11 @@ from app.schemas.provider import (
     ProviderStatusUpdate,
 )
 from app.schemas.service_request import (
+    ServiceRequestAdoptResponse,
+    ServiceRequestSeenResponse,
     ServiceRequestSubmit,
     ServiceRequestSummary,
+    SpServiceRequestListItem,
     SpServiceRequestResponse,
 )
 from app.schemas.sp_pricing import SpPriceUpdate, SpPricingResponse, SpVariantPricingUpdateResponse
@@ -426,6 +429,64 @@ async def service_request_summary(
 ):
     """Pending count, the limit and an active ban's end, for the form's states."""
     return await ServiceRequestService(db).pending_summary(current_user.id)
+
+
+# SVC-439: the SP app's request tracker. The literal paths are declared before
+# /{request_id}/..., and "summary" is above.
+
+
+@router.get("/me/service-requests", response_model=list[SpServiceRequestListItem])
+async def list_my_service_requests(
+    current_user: User = Depends(require_role("provider")),
+    db: AsyncSession = Depends(get_db),
+):
+    """The SP's requests, newest first, with the created / recommended service's
+    name and whether it is still active, the SP's seen / dismissed / adopted
+    marks and ``archived`` (adopted, or dismissed over 7 days ago)."""
+    return await ServiceRequestService(db).list_for_sp(current_user.id)
+
+
+@router.post("/me/service-requests/seen", response_model=ServiceRequestSeenResponse)
+async def mark_my_service_requests_seen(
+    current_user: User = Depends(require_role("provider")),
+    db: AsyncSession = Depends(get_db),
+):
+    """Mark every resolved request as seen (the tracker opened). Idempotent."""
+    unseen = await ServiceRequestService(db).mark_seen(current_user.id)
+    await db.commit()
+    return ServiceRequestSeenResponse(unseen_resolved_count=unseen)
+
+
+@router.post("/me/service-requests/{request_id}/dismiss", response_model=SpServiceRequestListItem)
+async def dismiss_my_service_request(
+    request_id: UUID,
+    current_user: User = Depends(require_role("provider")),
+    db: AsyncSession = Depends(get_db),
+):
+    """Dismiss a resolved request; it moves to Archived 7 days later. A repeat
+    keeps the first time. 404 ``SERVICE_REQUEST_NOT_FOUND``, 409
+    ``SERVICE_REQUEST_NOT_RESOLVED``."""
+    item = await ServiceRequestService(db).dismiss(current_user.id, request_id)
+    await db.commit()
+    return item
+
+
+@router.post(
+    "/me/service-requests/{request_id}/adopt-recommendation",
+    response_model=ServiceRequestAdoptResponse,
+)
+async def adopt_service_request_recommendation(
+    request_id: UUID,
+    current_user: User = Depends(require_role("provider")),
+    db: AsyncSession = Depends(get_db),
+):
+    """Add the admin's suggested service to the SP's services (KYC not needed),
+    with no price. The request's status is unchanged. 404
+    ``SERVICE_REQUEST_NOT_FOUND``, 409 ``SERVICE_REQUEST_NOT_RECOMMENDATION`` /
+    ``SERVICE_REQUEST_ALREADY_ADOPTED``, 422 ``RECOMMENDED_SERVICE_INACTIVE``."""
+    service_id = await ServiceRequestService(db).adopt_recommendation(current_user.id, request_id)
+    await db.commit()
+    return ServiceRequestAdoptResponse(service_id=service_id)
 
 
 # ---------------------------------------------------------------------------
