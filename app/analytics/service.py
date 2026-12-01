@@ -25,6 +25,9 @@ ACTIVE_WINDOWS = (7, 30)
 CHURN_IDLE_DAYS = 14
 GAP_MAX_PINCODES = 30
 UNKNOWN_PINCODE = "Unknown"
+PENDING_TREND_DAYS = 30
+TOP_CATEGORIES = 10
+SHOWN_HITS_MIN = 1
 STATUSES = (
     "requested",
     "accepted",
@@ -42,6 +45,10 @@ def _money(v: Decimal | float | int | None) -> float:
 
 def _ratio(num: float, den: float) -> float | None:
     return round(num / den, 4) if den else None
+
+
+def _hours(v: float | Decimal | None) -> float | None:
+    return None if v is None else round(float(v), 1)
 
 
 def _ist_date(ts: datetime) -> date:
@@ -397,3 +404,145 @@ class AnalyticsService:
                 )
             )
         return out
+
+    # --- Service requests (SVC-443) ----------------------------------------
+
+    async def service_requests(
+        self, weeks: int = 12, now: datetime | None = None
+    ) -> s.ServiceRequestsResponse:
+        as_of, _ = await self._meta()
+        ref = now or as_of
+        today = _ist_date(ref)
+        wk = week_starts(today, weeks)
+        window = {"start": wk[0], "today": today}
+
+        created = dict(
+            (
+                await self.db.execute(
+                    text(
+                        "SELECT created_week, count(*) FROM mv_service_requests "
+                        "WHERE created_week BETWEEN :start AND :today GROUP BY created_week"
+                    ),
+                    window,
+                )
+            ).all()
+        )
+        resolved = {r.week: r for r in await self._resolutions(window, by_week=True)}
+        (resolved_total,) = await self._resolutions(window, by_week=False)
+        submits = {r.week: r for r in await self._submits(window, by_week=True)}
+        (submits_total,) = await self._submits(window, by_week=False)
+
+        weekly = [
+            s.ServiceRequestWeek(
+                week_start=ws,
+                **self._counts(created.get(ws, 0), resolved.get(ws), submits.get(ws)),
+            )
+            for ws in wk
+        ]
+        totals = s.ServiceRequestCounts(
+            **self._counts(sum(created.values()), resolved_total, submits_total)
+        )
+
+        return s.ServiceRequestsResponse(
+            as_of=as_of,
+            pending=await self._pending(ref),
+            totals=totals,
+            weekly=weekly,
+            top_categories=await self._top_categories(window),
+            spam_flagged_sps=await self.db.scalar(
+                text(
+                    "SELECT count(DISTINCT sp_id) FROM mv_sp_request_bans "
+                    "WHERE cleared_at IS NULL AND banned_until > :ref"
+                ),
+                {"ref": ref},
+            ),
+        )
+
+    async def _pending(self, ref: datetime) -> s.PendingRequests:
+        sql = text(
+            "SELECT count(*) FROM mv_service_requests "
+            "WHERE created_at <= :t AND (resolved_at IS NULL OR resolved_at > :t)"
+        )
+        current = await self.db.scalar(sql, {"t": ref})
+        before = await self.db.scalar(sql, {"t": ref - timedelta(days=PENDING_TREND_DAYS)})
+        return s.PendingRequests(current=current, thirty_days_ago=before, change=current - before)
+
+    async def _resolutions(self, window: dict, *, by_week: bool) -> list:
+        """Resolved requests by IST week of resolved_at, or one row for the whole
+        window. Percentiles come from the requests' own durations either way."""
+        week = "resolved_week" if by_week else "NULL::date"
+        group = "GROUP BY resolved_week" if by_week else ""
+        return (
+            await self.db.execute(
+                text(
+                    f"SELECT {week} AS week, count(*) AS resolved, "
+                    "count(*) FILTER (WHERE status = 'APPROVED') AS approved, "
+                    "count(*) FILTER (WHERE status = 'REJECTED_WITH_REASON') AS with_reason, "
+                    "count(*) FILTER (WHERE status = 'REJECTED_WITH_RECOMMENDATION') "
+                    "AS with_recommendation, "
+                    "percentile_cont(0.5) WITHIN GROUP (ORDER BY resolution_hours) AS p50, "
+                    "percentile_cont(0.9) WITHIN GROUP (ORDER BY resolution_hours) AS p90 "
+                    "FROM mv_service_requests "
+                    "WHERE status <> 'PENDING' AND resolved_at IS NOT NULL "
+                    f"AND resolved_week BETWEEN :start AND :today {group}"
+                ),
+                window,
+            )
+        ).all()
+
+    async def _submits(self, window: dict, *, by_week: bool) -> list:
+        week = "week_start" if by_week else "NULL::date"
+        group = "GROUP BY week_start" if by_week else ""
+        return (
+            await self.db.execute(
+                text(
+                    f"SELECT {week} AS week, count(*) AS submitted, "
+                    "count(*) FILTER (WHERE shown_hits >= :min_hits) AS with_hits "
+                    "FROM mv_service_request_submits "
+                    f"WHERE week_start BETWEEN :start AND :today {group}"
+                ),
+                {**window, "min_hits": SHOWN_HITS_MIN},
+            )
+        ).all()
+
+    @staticmethod
+    def _counts(created: int, res, sub) -> dict:
+        resolved = res.resolved if res else 0
+        approved = res.approved if res else 0
+        submitted = sub.submitted if sub else 0
+        with_hits = sub.with_hits if sub else 0
+        return {
+            "created": created,
+            "resolved": resolved,
+            "approved": approved,
+            "rejected_with_reason": res.with_reason if res else 0,
+            "rejected_with_recommendation": res.with_recommendation if res else 0,
+            "approval_rate": _ratio(approved, resolved),
+            "p50_hours": _hours(res.p50) if res else None,
+            "p90_hours": _hours(res.p90) if res else None,
+            "submitted": submitted,
+            "with_hits": with_hits,
+            "hit_rate": _ratio(with_hits, submitted),
+        }
+
+    async def _top_categories(self, window: dict) -> list[s.RequestedCategory]:
+        rows = (
+            await self.db.execute(
+                text(
+                    "SELECT proposed_category_id, category_name, parent_name, count(*) AS n "
+                    "FROM mv_service_requests WHERE created_week BETWEEN :start AND :today "
+                    "GROUP BY proposed_category_id, category_name, parent_name "
+                    "ORDER BY n DESC, category_name LIMIT :lim"
+                ),
+                {**window, "lim": TOP_CATEGORIES},
+            )
+        ).all()
+        return [
+            s.RequestedCategory(
+                category_id=r.proposed_category_id,
+                name=r.category_name,
+                parent_name=r.parent_name,
+                count=r.n,
+            )
+            for r in rows
+        ]
