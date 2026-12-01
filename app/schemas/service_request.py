@@ -92,6 +92,48 @@ class ServiceRequestSummary(BaseModel):
     pending_count: int
     max_pending: int
     banned_until: datetime | None
+    # SVC-439: resolved requests the SP hasn't seen in the tracker yet (the badge).
+    unseen_resolved_count: int
+
+
+class SpServiceRequestListItem(BaseModel):
+    """SVC-439: one row of the SP app's request tracker. No ``resolved_by``.
+
+    The ``*_service_name`` / ``*_service_active`` pairs are null when their id
+    is. A service is only ever soft-deleted, so a set id always has a name; a
+    false ``*_active`` means the admin has since switched it off, and the app
+    hides the action that would open it.
+    """
+
+    id: uuid.UUID
+    proposed_name: str
+    status: ServiceRequestStatus
+    rejection_reason: str | None
+    created_at: datetime
+    resolved_at: datetime | None
+    created_service_id: uuid.UUID | None
+    created_service_name: str | None
+    created_service_active: bool | None
+    recommended_service_id: uuid.UUID | None
+    recommended_service_name: str | None
+    recommended_service_active: bool | None
+    seen_at: datetime | None
+    dismissed_at: datetime | None
+    adopted_at: datetime | None
+    # Adopted, or dismissed more than 7 days ago. Computed on read.
+    archived: bool
+
+
+class ServiceRequestSeenResponse(BaseModel):
+    """SVC-439: the unseen count after ``POST .../seen`` (0)."""
+
+    unseen_resolved_count: int
+
+
+class ServiceRequestAdoptResponse(BaseModel):
+    """SVC-439: the service now in the SP's services; the app opens its Prices."""
+
+    service_id: uuid.UUID
 
 
 class SpRequestBanResponse(BaseModel):

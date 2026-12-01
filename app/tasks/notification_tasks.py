@@ -240,6 +240,25 @@ VARIANT_ADDED_TEMPLATE: dict[str, str] = {
     "body": '{service} now has "{label}". Set your price so customers can book it.',
 }
 
+# SVC-439: an admin resolved the SP's service request. Titles are fixed;
+# ``{service}`` is the created service (approved) or the SP's proposed name, and
+# ``{alt}`` the recommended service. The rejection reason is NOT here: this
+# shows on a lock screen (as SVC-444); the tracker shows it.
+SERVICE_REQUEST_RESOLVED_TEMPLATES: dict[str, dict[str, str]] = {
+    "service_request_approved": {
+        "title": "Service request approved",
+        "body": "Great news — {service} is live! Tap to set your price.",
+    },
+    "service_request_rejected": {
+        "title": "Service request not approved",
+        "body": "{service} wasn't approved. Reason inside.",
+    },
+    "service_request_recommended": {
+        "title": "Try a similar service",
+        "body": "{service} wasn't approved — admin suggests {alt}. Tap to adopt.",
+    },
+}
+
 # SVC-486: a commission change on an option the SP prices. Percents are plain
 # numbers ("20", "30.04") and the date reads "06 Dec 2026" in every language.
 # ``commission_change_today`` is a decrease that took effect at once.
@@ -288,6 +307,7 @@ _PROVIDER_PUSH_ENGLISH: dict[str, dict[str, str]] = {
     "kyc_rejected": dict(KYC_REJECTED_TEMPLATE),
     "variant_added": dict(VARIANT_ADDED_TEMPLATE),
     **{key: dict(t) for key, t in COMMISSION_CHANGE_TEMPLATES.items()},
+    **{key: dict(t) for key, t in SERVICE_REQUEST_RESOLVED_TEMPLATES.items()},
 }
 _PROVIDER_PUSH_ENGLISH["new_request"]["service_fallback"] = "A new service request"
 _PROVIDER_PUSH_ENGLISH["new_request"]["more_services"] = "{service} + {count} more"
@@ -348,6 +368,18 @@ PROVIDER_PUSH_TRANSLATIONS: dict[str, dict[str, dict[str, str]]] = {
         "update_available": {
             "title": "अपडेट उपलब्ध है",
             "body": "EazyServ v{version} तैयार है। अपडेट करने के लिए टैप करें।",
+        },
+        "service_request_approved": {
+            "title": "सर्विस रिक्वेस्ट मंज़ूर हुई",
+            "body": "खुशखबरी — {service} अब लाइव है! अपना दाम तय करने के लिए टैप करें।",
+        },
+        "service_request_rejected": {
+            "title": "सर्विस रिक्वेस्ट मंज़ूर नहीं हुई",
+            "body": "{service} मंज़ूर नहीं हुई। कारण ऐप में देखें।",
+        },
+        "service_request_recommended": {
+            "title": "मिलती-जुलती सर्विस आज़माएँ",
+            "body": "{service} मंज़ूर नहीं हुई — एडमिन {alt} सुझाते हैं। अपनाने के लिए टैप करें।",
         },
         "kyc_rejected": {
             "title": "आपके दस्तावेज़ नामंज़ूर हो गए",
@@ -425,6 +457,18 @@ PROVIDER_PUSH_TRANSLATIONS: dict[str, dict[str, dict[str, str]]] = {
         "update_available": {
             "title": "अपडेट उपलब्ध आहे",
             "body": "EazyServ v{version} तयार आहे. अपडेट करण्यासाठी टॅप करा.",
+        },
+        "service_request_approved": {
+            "title": "सर्व्हिस विनंती मंजूर झाली",
+            "body": "आनंदाची बातमी — {service} आता लाइव्ह आहे! तुमचा दर ठरवण्यासाठी टॅप करा.",
+        },
+        "service_request_rejected": {
+            "title": "सर्व्हिस विनंती मंजूर झाली नाही",
+            "body": "{service} मंजूर झाली नाही. कारण ॲपमध्ये पहा.",
+        },
+        "service_request_recommended": {
+            "title": "मिळतीजुळती सर्व्हिस वापरून पहा",
+            "body": "{service} मंजूर झाली नाही — ॲडमिन {alt} सुचवतात. स्वीकारण्यासाठी टॅप करा.",
         },
         "kyc_rejected": {
             "title": "तुमची कागदपत्रे नामंजूर झाली",
@@ -1412,6 +1456,73 @@ def send_kyc_rejected_notification(self, user_id: str):
                 )
             except _DEAD_TOKEN_ERRORS as dead:
                 # SVC-301: clear it once, and let the app show the rejection.
+                _clear_dead_fcm_token(db, user, dead)
+
+    except Exception as exc:
+        self.retry(exc=exc)
+
+
+# SVC-439: which push a resolved request gets, by its saved status.
+_SERVICE_REQUEST_PUSH_KEYS: dict[str, str] = {
+    "APPROVED": "service_request_approved",
+    "REJECTED_WITH_REASON": "service_request_rejected",
+    "REJECTED_WITH_RECOMMENDATION": "service_request_recommended",
+}
+
+
+@celery_app.task(
+    bind=True,
+    max_retries=3,
+    default_retry_delay=5,
+    name="app.tasks.notification_tasks.send_service_request_resolved_notification",
+)
+def send_service_request_resolved_notification(self, service_request_id: str):
+    """Tell an SP how an admin resolved their service request (SVC-439).
+
+    The copy follows the request's saved status, so it can't disagree with what
+    the tracker shows. No reason in the push (lock screen). No-ops for a PENDING
+    or unknown request, or an SP without an FCM token: the tracker still shows
+    it. The tap opens the tracker on this request (``service_request_id``).
+    """
+    from app.database import SyncSessionLocal
+    from app.models.service import Service
+    from app.models.service_request import ServiceRequest
+    from app.models.user import User
+
+    try:
+        with SyncSessionLocal() as db:
+            request = db.get(ServiceRequest, service_request_id)
+            if request is None:
+                return
+            key = _SERVICE_REQUEST_PUSH_KEYS.get(request.status)
+            if key is None:
+                return
+            user = db.get(User, request.sp_id)
+            if not user or not user.fcm_token:
+                return
+
+            def _name(service_id) -> str | None:
+                service = db.get(Service, service_id) if service_id else None
+                return service.name if service else None
+
+            fields = {"service": request.proposed_name}
+            if key == "service_request_approved":
+                fields["service"] = _name(request.created_service_id) or request.proposed_name
+            if key == "service_request_recommended":
+                fields["alt"] = _name(request.recommended_service_id)
+            title, body = provider_push_copy(key, push_language(user), **fields)
+            try:
+                send_push_notification(
+                    token=user.fcm_token,
+                    title=title,
+                    body=body,
+                    data={
+                        "type": "service_request",
+                        "event": key,
+                        "service_request_id": str(request.id),
+                    },
+                )
+            except _DEAD_TOKEN_ERRORS as dead:
                 _clear_dead_fcm_token(db, user, dead)
 
     except Exception as exc:

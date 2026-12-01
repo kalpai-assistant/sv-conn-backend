@@ -104,7 +104,9 @@ async def reject_service_request(
         audit_actor(request, admin), request_id, body.reason
     )
     await db.commit()
-    return await AdminServiceRequestService(db).detail(request_id, detector)
+    detail = await AdminServiceRequestService(db).detail(request_id, detector)
+    _push_resolved_if_active(detail)
+    return detail
 
 
 @router.post("/{request_id}/reject-with-recommendation", response_model=AdminServiceRequestDetail)
@@ -123,7 +125,9 @@ async def reject_service_request_with_recommendation(
         audit_actor(request, admin), request_id, body.recommended_service_id
     )
     await db.commit()
-    return await AdminServiceRequestService(db).detail(request_id, detector)
+    detail = await AdminServiceRequestService(db).detail(request_id, detector)
+    _push_resolved_if_active(detail)
+    return detail
 
 
 @router.post("/{request_id}/approve", response_model=AdminServiceRequestDetail)
@@ -142,4 +146,30 @@ async def approve_service_request(
     422 ``CATALOG_INVALID`` (``details.field``), 409 ``CATALOG_NAME_TAKEN``."""
     await AdminServiceRequestActions(db).approve(audit_actor(request, admin), request_id, body)
     await db.commit()
-    return await AdminServiceRequestService(db).detail(request_id, detector)
+    detail = await AdminServiceRequestService(db).detail(request_id, detector)
+    _push_resolved_if_active(detail)
+    return detail
+
+
+def _push_resolved_if_active(detail: AdminServiceRequestDetail) -> None:
+    """Enqueue the SP's resolution push (SVC-439). Call only after the commit, so
+    the worker reads the resolved row. Skipped for a deactivated or deleted SP
+    (``detail.sp.is_active`` is ``sp_account_active``). Best effort, like
+    ``_push_kyc_rejected``: the resolution is already saved, and a broker problem
+    shouldn't report it as failed. The task picks the copy from the saved status.
+    """
+    if not detail.sp.is_active:
+        return
+    # Imported here to keep FastAPI cold start off the Celery broker path.
+    import structlog
+
+    from app.tasks.notification_tasks import send_service_request_resolved_notification
+
+    try:
+        send_service_request_resolved_notification.delay(service_request_id=str(detail.id))
+    except Exception as exc:  # noqa: BLE001
+        structlog.get_logger(__name__).error(
+            "service_request.resolved_push_enqueue_failed",
+            service_request_id=str(detail.id),
+            error=str(exc),
+        )

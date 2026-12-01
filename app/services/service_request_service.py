@@ -32,16 +32,24 @@ from datetime import datetime, timedelta
 from typing import NamedTuple
 
 from fastapi import status
-from sqlalchemy import and_, case, func, or_, select
+from sqlalchemy import and_, case, func, or_, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from app.exceptions import AppException, ProviderNotFound
 from app.models.category import Category
 from app.models.provider_profile import ProviderProfile
+from app.models.provider_service import ProviderService as ProviderServiceModel
+from app.models.service import Service
 from app.models.service_request import REJECTED_STATUSES, ServiceRequest, ServiceRequestStatus
 from app.models.sp_request_ban import SpRequestBan
 from app.schemas.catalog_similarity import SimilarityHitResponse
-from app.schemas.service_request import ServiceRequestSubmit, ServiceRequestSummary
+from app.schemas.service_request import (
+    ServiceRequestSubmit,
+    ServiceRequestSummary,
+    SpServiceRequestListItem,
+)
 from app.services.catalog_similarity import CatalogSimilarityDetector
 from app.services.marketplace_events import record_server_event
 
@@ -73,6 +81,21 @@ SUBMITTED_EVENT = "service_request.submitted"
 
 SERVICE_REQUEST_INVALID = "SERVICE_REQUEST_INVALID"
 SERVICE_REQUEST_LIKELY_DUPLICATE = "SERVICE_REQUEST_LIKELY_DUPLICATE"
+
+# SVC-439: the SP tracker's error codes. NOT_FOUND is the admin routes' code
+# too; another SP's request is "not found", so its existence never leaks.
+SERVICE_REQUEST_NOT_FOUND = "SERVICE_REQUEST_NOT_FOUND"
+SERVICE_REQUEST_NOT_RESOLVED = "SERVICE_REQUEST_NOT_RESOLVED"
+SERVICE_REQUEST_NOT_RECOMMENDATION = "SERVICE_REQUEST_NOT_RECOMMENDATION"
+SERVICE_REQUEST_ALREADY_ADOPTED = "SERVICE_REQUEST_ALREADY_ADOPTED"
+RECOMMENDED_SERVICE_INACTIVE = "RECOMMENDED_SERVICE_INACTIVE"
+
+# SVC-439: a dismissed request moves to the tracker's Archived section this long
+# after the dismiss. An adopted one moves at once.
+ARCHIVE_AFTER_DISMISS = timedelta(days=7)
+
+_CreatedService = aliased(Service)
+_RecommendedService = aliased(Service)
 
 
 class ServiceRequestBanned(AppException):
@@ -114,6 +137,29 @@ class ServiceRequestLikelyDuplicate(AppException):
             status_code=status.HTTP_409_CONFLICT,
             code=SERVICE_REQUEST_LIKELY_DUPLICATE,
             details={"hits": hits},
+        )
+
+
+class SpServiceRequestNotFound(AppException):
+    def __init__(self):
+        super().__init__(
+            "Service request not found",
+            status_code=status.HTTP_404_NOT_FOUND,
+            code=SERVICE_REQUEST_NOT_FOUND,
+        )
+
+
+class SpServiceRequestConflict(AppException):
+    def __init__(self, message: str, code: str):
+        super().__init__(message, status_code=status.HTTP_409_CONFLICT, code=code)
+
+
+class RecommendedServiceInactive(AppException):
+    def __init__(self):
+        super().__init__(
+            "The suggested service is no longer offered",
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            code=RECOMMENDED_SERVICE_INACTIVE,
         )
 
 
@@ -232,25 +278,146 @@ class ServiceRequestService:
         app's form states. A plain read: takes no lock, so it never queues
         behind a submit. Raises ``ProviderNotFound`` if ``sp_id`` is not an SP.
         """
+        await self._require_sp(sp_id)
+        now = await self._now()
+        is_pending = ServiceRequest.status == ServiceRequestStatus.PENDING.value
+        pending, unseen = (
+            await self.db.execute(
+                select(
+                    func.count().filter(is_pending),
+                    # SVC-439: the badge.
+                    func.count().filter(~is_pending, ServiceRequest.sp_seen_at.is_(None)),
+                ).where(ServiceRequest.sp_id == sp_id)
+            )
+        ).one()
+        return ServiceRequestSummary(
+            pending_count=pending,
+            max_pending=MAX_PENDING_REQUESTS,
+            banned_until=await self._active_ban_until(sp_id, now),
+            unseen_resolved_count=unseen,
+        )
+
+    # -- SVC-439: the SP app's tracker -------------------------------------
+
+    async def list_for_sp(self, sp_id: uuid.UUID) -> list[SpServiceRequestListItem]:
+        """The SP's requests, newest first, with the names and active flags of
+        the created and recommended services. One query. Raises
+        ``ProviderNotFound`` if ``sp_id`` is not an SP."""
+        await self._require_sp(sp_id)
+        return await self._items(ServiceRequest.sp_id == sp_id)
+
+    async def mark_seen(self, sp_id: uuid.UUID) -> int:
+        """Stamp ``sp_seen_at`` on the SP's resolved, unseen requests. Idempotent.
+        Returns the unseen count afterwards (0). The caller commits."""
+        await self._require_sp(sp_id)
+        await self.db.execute(
+            update(ServiceRequest)
+            .where(
+                ServiceRequest.sp_id == sp_id,
+                ServiceRequest.status != ServiceRequestStatus.PENDING.value,
+                ServiceRequest.sp_seen_at.is_(None),
+            )
+            .values(sp_seen_at=func.now())
+            .execution_options(synchronize_session=False)
+        )
+        return 0
+
+    async def dismiss(self, sp_id: uuid.UUID, request_id: uuid.UUID) -> SpServiceRequestListItem:
+        """Stamp ``sp_dismissed_at`` on a resolved request; a repeat keeps the
+        first stamp. 404 if it isn't this SP's, 409 while PENDING. The caller
+        commits."""
+        request = await self._own_locked(sp_id, request_id)
+        if request.status == ServiceRequestStatus.PENDING.value:
+            raise SpServiceRequestConflict(
+                "A pending request can't be dismissed", SERVICE_REQUEST_NOT_RESOLVED
+            )
+        if request.sp_dismissed_at is None:
+            request.sp_dismissed_at = await self._now()
+            await self.db.flush()
+        (item,) = await self._items(ServiceRequest.id == request_id)
+        return item
+
+    async def adopt_recommendation(self, sp_id: uuid.UUID, request_id: uuid.UUID) -> uuid.UUID:
+        """ "Use this instead": add the admin's recommended service to the SP and
+        stamp ``adopted_at``. Returns that service's id.
+
+        Inserts ``provider_services`` directly, like SVC-441's approve, not via
+        ``subscribe_to_service``: it resolves the SP's own request, so it works
+        before KYC is verified (Jira 14999 #5). Already subscribed → no insert.
+        No price row (the SP prices per variant) and no ``status`` change
+        (SVC-443's approval metrics read it). 404 if it isn't this SP's; 409
+        unless REJECTED_WITH_RECOMMENDATION and not yet adopted; 422 if the
+        recommended service is switched off. The caller commits.
+        """
+        request = await self._own_locked(sp_id, request_id)
+        if request.status != ServiceRequestStatus.REJECTED_WITH_RECOMMENDATION.value:
+            raise SpServiceRequestConflict(
+                "This request has no suggested service", SERVICE_REQUEST_NOT_RECOMMENDATION
+            )
+        if request.adopted_at is not None:
+            raise SpServiceRequestConflict(
+                "The suggested service was already added", SERVICE_REQUEST_ALREADY_ADOPTED
+            )
+        service_id = request.recommended_service_id
+        is_active = await self.db.scalar(select(Service.is_active).where(Service.id == service_id))
+        if not is_active:
+            raise RecommendedServiceInactive()
+
+        await self.db.execute(
+            pg_insert(ProviderServiceModel)
+            .values(id=uuid.uuid4(), provider_id=sp_id, service_id=service_id)
+            .on_conflict_do_nothing(constraint="uix_provider_service")
+        )
+        request.adopted_at = await self._now()
+        await self.db.flush()
+        return service_id
+
+    async def _items(self, *where) -> list[SpServiceRequestListItem]:
+        """Tracker rows matching ``where``, newest first: one SELECT, the two
+        service names and active flags joined in (no N+1)."""
+        now = await self._now()
+        rows = (
+            await self.db.execute(
+                select(
+                    ServiceRequest,
+                    _CreatedService.name,
+                    _CreatedService.is_active,
+                    _RecommendedService.name,
+                    _RecommendedService.is_active,
+                )
+                .outerjoin(_CreatedService, _CreatedService.id == ServiceRequest.created_service_id)
+                .outerjoin(
+                    _RecommendedService,
+                    _RecommendedService.id == ServiceRequest.recommended_service_id,
+                )
+                .where(*where)
+                .order_by(ServiceRequest.created_at.desc(), ServiceRequest.id.desc())
+            )
+        ).all()
+        return [
+            _list_item(request, now, created_name, created_active, rec_name, rec_active)
+            for request, created_name, created_active, rec_name, rec_active in rows
+        ]
+
+    async def _require_sp(self, sp_id: uuid.UUID) -> None:
         exists = await self.db.scalar(
             select(ProviderProfile.id).where(ProviderProfile.user_id == sp_id)
         )
         if exists is None:
             raise ProviderNotFound(sp_id)
-        now = await self._now()
-        pending = await self.db.scalar(
-            select(func.count())
-            .select_from(ServiceRequest)
-            .where(
-                ServiceRequest.sp_id == sp_id,
-                ServiceRequest.status == ServiceRequestStatus.PENDING.value,
+
+    async def _own_locked(self, sp_id: uuid.UUID, request_id: uuid.UUID) -> ServiceRequest:
+        """The SP's own request, row-locked so a double tap can't adopt twice."""
+        request = (
+            await self.db.execute(
+                select(ServiceRequest)
+                .where(ServiceRequest.id == request_id, ServiceRequest.sp_id == sp_id)
+                .with_for_update()
             )
-        )
-        return ServiceRequestSummary(
-            pending_count=pending,
-            max_pending=MAX_PENDING_REQUESTS,
-            banned_until=await self._active_ban_until(sp_id, now),
-        )
+        ).scalar_one_or_none()
+        if request is None:
+            raise SpServiceRequestNotFound()
+        return request
 
     async def _check_request_category(self, category_id: uuid.UUID) -> None:
         """A request may name ``category_id``: it exists, is active and has no
@@ -369,6 +536,38 @@ class ServiceRequestService:
                 or_(SpRequestBan.cleared_at.is_not(None), SpRequestBan.banned_until <= now),
             )
         )
+
+
+def _list_item(
+    request: ServiceRequest,
+    now: datetime,
+    created_name: str | None,
+    created_active: bool | None,
+    rec_name: str | None,
+    rec_active: bool | None,
+) -> SpServiceRequestListItem:
+    dismissed = request.sp_dismissed_at
+    archived = request.adopted_at is not None or (
+        dismissed is not None and dismissed < now - ARCHIVE_AFTER_DISMISS
+    )
+    return SpServiceRequestListItem(
+        id=request.id,
+        proposed_name=request.proposed_name,
+        status=request.status,
+        rejection_reason=request.rejection_reason,
+        created_at=request.created_at,
+        resolved_at=request.resolved_at,
+        created_service_id=request.created_service_id,
+        created_service_name=created_name,
+        created_service_active=created_active,
+        recommended_service_id=request.recommended_service_id,
+        recommended_service_name=rec_name,
+        recommended_service_active=rec_active,
+        seen_at=request.sp_seen_at,
+        dismissed_at=dismissed,
+        adopted_at=request.adopted_at,
+        archived=archived,
+    )
 
 
 def _active(now: datetime):
