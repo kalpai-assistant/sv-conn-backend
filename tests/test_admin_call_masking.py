@@ -31,7 +31,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 from app.config import get_settings
 from app.models.address import Address
@@ -46,6 +46,27 @@ pytestmark = pytest.mark.asyncio
 # Mumbai point, borrowed from test_call_masking_allocation. The FK on
 # bookings.consumer_address_id is what fails without an address.
 ADDRESS_POINT = "POINT(72.8777 19.0760)"
+
+
+@pytest.fixture(autouse=True)
+async def _clear_pool_after_test(db_session):
+    """Wipe virtual_number_pool + call_mappings after each test.
+
+    Real HTTP tests commit through the endpoint, and the db_session
+    rollback at teardown doesn't catch committed rows. Without this
+    cleanup, numbers this file seeds leak into later files — notably
+    test_call_masking_allocation, whose allocator picks the oldest
+    added_at, i.e. ours — and its `mapping.virtual_number_id == number.id`
+    assertion flips. Mirrors the hard-release reset other files do by
+    hand with `_unique_e164`, but centralised.
+    """
+    yield
+    # Order matters: mappings FK pool + bookings; wipe mappings first so
+    # the next test's BookingFactory + pool seeds start clean. Tests here
+    # don't seed anything else we need to drop.
+    await db_session.execute(delete(CallMapping))
+    await db_session.execute(delete(VirtualNumberPool))
+    await db_session.commit()
 
 
 # ---------------------------------------------------------------------------
