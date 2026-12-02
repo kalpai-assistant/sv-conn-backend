@@ -61,21 +61,13 @@ async def list_pool(db: AsyncSession = Depends(get_db)) -> PoolListResponse:
     # mapping per virtual_number_id is the invariant — allocator uses
     # SELECT FOR UPDATE on pool with LEFT JOIN on active mappings.
     pool_rows = (
-        (
-            await db.execute(
-                select(VirtualNumberPool).order_by(VirtualNumberPool.added_at.desc())
-            )
-        )
+        (await db.execute(select(VirtualNumberPool).order_by(VirtualNumberPool.added_at.desc())))
         .scalars()
         .all()
     )
 
     mapping_rows = (
-        (
-            await db.execute(
-                select(CallMapping).where(CallMapping.released_at.is_(None))
-            )
-        )
+        (await db.execute(select(CallMapping).where(CallMapping.released_at.is_(None))))
         .scalars()
         .all()
     )
