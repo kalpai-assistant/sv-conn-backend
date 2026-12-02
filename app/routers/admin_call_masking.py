@@ -73,11 +73,15 @@ async def list_pool(db: AsyncSession = Depends(get_db)) -> PoolListResponse:
     )
     mapping_by_vn: dict[uuid.UUID, CallMapping] = {m.virtual_number_id: m for m in mapping_rows}
 
+    # call_records has no direct virtual_number_id (SVC-450); hop through
+    # call_mappings. Unmatched records (call_mapping_id IS NULL) deliberately
+    # don't count — they're not attributable to any pool row.
     count_rows = (
         await db.execute(
-            select(CallRecord.virtual_number_id, func.count(CallRecord.id))
+            select(CallMapping.virtual_number_id, func.count(CallRecord.id))
+            .join(CallMapping, CallRecord.call_mapping_id == CallMapping.id)
             .where(CallRecord.started_at >= since_24h)
-            .group_by(CallRecord.virtual_number_id)
+            .group_by(CallMapping.virtual_number_id)
         )
     ).all()
     count_by_vn: dict[uuid.UUID, int] = {vn: c for vn, c in count_rows if vn is not None}
