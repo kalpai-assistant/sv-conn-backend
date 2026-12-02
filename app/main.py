@@ -18,6 +18,7 @@ from app.middleware.rate_limit import RateLimitMiddleware
 from app.middleware.request_id import RequestIDMiddleware
 from app.routers import (
     admin,
+    admin_call_masking,
     admin_team,
     auth,
     bookings,
@@ -155,6 +156,7 @@ def create_app() -> FastAPI:
     app.include_router(tracking.router, prefix=prefix)
     app.include_router(admin.router, prefix=prefix)
     app.include_router(admin_team.router, prefix=prefix)
+    app.include_router(admin_call_masking.router, prefix=prefix)
     app.include_router(downloads.router, prefix=prefix)
 
     # SVC-450: Exotel webhooks are provider-initiated, so they live outside

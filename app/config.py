@@ -280,6 +280,12 @@ class Settings(BaseSettings):
     EXOTEL_WEBHOOK_SECRET: str = ""
     SKIP_EXOTEL_SIG: bool = False
 
+    # SVC-504: ceiling on live rows in ``virtual_number_pool`` (status in
+    # active / disabled; retired doesn't count). Add-number via the admin
+    # console refuses past this. Exotel billing is per-number, so a cap
+    # prevents the admin UI from scaling spend by mistake.
+    CALL_MASKING_POOL_MAX: int = 50
+
     # Observability (SVC-46)
     # Environment tag propagated to Sentry + log records. staging | production | dev.
     ENVIRONMENT: str = "dev"
