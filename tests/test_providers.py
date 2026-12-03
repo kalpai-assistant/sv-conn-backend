@@ -6,9 +6,10 @@ Covers POST /providers/me/services and DELETE /providers/me/services/{id}.
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.models.category import Category
+from app.models.professional import Professional
 from app.models.provider_profile import KYCStatus, ProviderProfile
 from app.models.provider_service import ProviderService as ProviderServiceModel
 from app.models.service import Service
@@ -76,7 +77,12 @@ async def test_subscribe_success(client, auth_headers, db_session):
 
 @pytest.mark.asyncio
 async def test_subscribe_unverified_kyc(client, auth_headers, db_session):
-    """Provider with PENDING KYC → 403."""
+    """SVC-507: a provider with PENDING KYC can pick services (onboarding asks
+    for them before KYC).
+
+    FAILURE CAUGHT: the KYC gate coming back, which locks the services step on
+    a first run (beta has KYC auto-approve off). That it doesn't open dispatch
+    is locked in test_earnings_range.py."""
     user, _ = await _seed_provider(db_session, kyc_status=KYCStatus.PENDING)
     service = await _seed_service(db_session)
 
@@ -86,13 +92,24 @@ async def test_subscribe_unverified_kyc(client, auth_headers, db_session):
         headers=auth_headers(str(user.id), "provider"),
     )
 
-    assert response.status_code == 403
-    assert "verified" in response.json()["message"].lower()
+    assert response.status_code == 201, response.text
+    row = await db_session.scalar(
+        select(ProviderServiceModel).where(
+            ProviderServiceModel.provider_id == user.id,
+            ProviderServiceModel.service_id == service.id,
+        )
+    )
+    assert row is not None
 
 
 @pytest.mark.asyncio
 async def test_subscribe_no_profile(client, auth_headers, db_session):
-    """Provider user without a ProviderProfile row → 403 with 'profile not found' message."""
+    """SVC-507: a provider with no profile row yet gets one, with its
+    Pro-for-self, exactly as ``GET /providers/me`` would make it.
+
+    FAILURE CAUGHT: the services step (now first in onboarding) racing
+    ``GET /providers/me`` and failing with PROVIDER_PROFILE_NOT_FOUND, or the
+    subscribe making a second profile / no Pro-for-self."""
     user = await UserFactory.create(db_session, role="provider")
     service = await _seed_service(db_session)
 
@@ -102,8 +119,32 @@ async def test_subscribe_no_profile(client, auth_headers, db_session):
         headers=auth_headers(str(user.id), "provider"),
     )
 
-    assert response.status_code == 403
-    assert "profile not found" in response.json()["message"].lower()
+    assert response.status_code == 201, response.text
+    profiles = (
+        await db_session.scalars(select(ProviderProfile).where(ProviderProfile.user_id == user.id))
+    ).all()
+    assert len(profiles) == 1
+    assert profiles[0].kyc_status == KYCStatus.PENDING
+    pros = (
+        await db_session.scalars(
+            select(Professional).where(
+                Professional.service_provider_id == user.id, Professional.user_id == user.id
+            )
+        )
+    ).all()
+    assert len(pros) == 1
+
+    # The profile GET /providers/me then reads is that same row.
+    me = await client.get("/api/v1/providers/me", headers=auth_headers(str(user.id), "provider"))
+    assert me.status_code == 200
+    assert (
+        await db_session.scalar(
+            select(func.count())
+            .select_from(ProviderProfile)
+            .where(ProviderProfile.user_id == user.id)
+        )
+        == 1
+    )
 
 
 @pytest.mark.asyncio
