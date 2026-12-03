@@ -1,5 +1,6 @@
 """SVC-440: the admin service request review queue (/admin/service-requests),
 SVC-442's two rejects and the picker's catalog search, and SVC-441's approve.
+SVC-508: the SP's active ban, its clear, and the created service's category.
 
 Money goes out as JSON numbers, never Decimal strings. ``status`` is
 the stored value (``PENDING``, ``APPROVED``, ``REJECTED_WITH_REASON``,
@@ -28,6 +29,9 @@ class AdminServiceRequestRow(BaseModel):
     proposed_name: str
     category_id: uuid.UUID
     category_name: str
+    # SVC-508: the category of the service an approve created (the admin may
+    # have moved it); null unless APPROVED.
+    created_service_category_name: str | None
     sp_user_id: uuid.UUID
     # business_name, else the user's name, else their phone.
     sp_display_name: str
@@ -36,6 +40,25 @@ class AdminServiceRequestRow(BaseModel):
 
 class AdminServiceRequestCount(BaseModel):
     count: int
+
+
+class AdminSpActiveBan(BaseModel):
+    """SVC-508: an SP's active service request ban (not cleared, not expired)."""
+
+    banned_until: datetime
+    reason: str
+
+
+class AdminSpBanCleared(BaseModel):
+    """SVC-508: ``POST /admin/service-requests/sps/{sp_user_id}/clear-ban``. The
+    ban that was cleared; with more than one active row, the one that ended last."""
+
+    sp_user_id: uuid.UUID
+    ban_id: uuid.UUID
+    banned_until: datetime
+    reason: str
+    cleared_at: datetime
+    cleared_by: uuid.UUID | None
 
 
 class AdminServiceRequestSp(BaseModel):
@@ -50,6 +73,8 @@ class AdminServiceRequestSp(BaseModel):
     # False when the account is deactivated (users.is_active) or deleted
     # (users.deleted_at): approve then adds nothing to them.
     is_active: bool
+    # SVC-508: null when the SP isn't banned now (never, expired, or cleared).
+    active_ban: AdminSpActiveBan | None
 
 
 class AdminSimilarService(BaseModel):
@@ -86,6 +111,9 @@ class AdminServiceRequestDetail(BaseModel):
     recommended_service_name: str | None
     created_service_id: uuid.UUID | None
     created_service_name: str | None
+    # SVC-508: the created service's category; null unless APPROVED.
+    created_service_category_id: uuid.UUID | None
+    created_service_category_name: str | None
     resolved_at: datetime | None
     # Only filled for a PENDING request; a resolved one gets [] for both.
     similar_services: list[AdminSimilarService]

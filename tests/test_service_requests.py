@@ -192,13 +192,12 @@ async def test_tenth_rejection_bans(db_session):
     sp = await _sp(db_session)
     service = ServiceRequestService(db_session)
     await _requests(db_session, sp, APPROVED, 20)
-    await _requests(db_session, sp, REJECTED, 5)
-    await _requests(db_session, sp, RECOMMENDED, 4)
+    await _requests(db_session, sp, REJECTED, 9)
 
     assert await service.trigger_spam_check_on_rejection(sp.id) is None
     assert await _bans(db_session, sp) == []
 
-    await _requests(db_session, sp, RECOMMENDED, 1)
+    await _requests(db_session, sp, REJECTED, 1)
     ban = await service.trigger_spam_check_on_rejection(sp.id)
     assert ban is not None
     assert ban.reason == "Spam detection: 10 rejected requests"
@@ -216,12 +215,49 @@ async def test_rate_bans_above_seventy_percent_only(db_session):
     assert await service.trigger_spam_check_on_rejection(at_seventy.id) is None
 
     over = await _sp(db_session)
-    await _requests(db_session, over, REJECTED, 3)
-    await _requests(db_session, over, RECOMMENDED, 2)
+    await _requests(db_session, over, REJECTED, 5)
     await _requests(db_session, over, APPROVED, 2)
     ban = await service.trigger_spam_check_on_rejection(over.id)
     assert ban is not None
     assert ban.reason == "Spam detection: 5 of 7 resolved requests rejected"
+
+
+async def test_recommendations_do_not_count_toward_the_ban(db_session):
+    """FAILURE CAUGHT (SVC-508): the ban count widened back to both rejected kinds,
+    so an SP who keeps proposing things that already exist, and adopts the
+    suggestion, is banned for 30 days. Neither the absolute (10) nor the rate
+    (4 of 5) rule may fire on recommendations."""
+    service = ServiceRequestService(db_session)
+
+    ten = await _sp(db_session)
+    await _requests(db_session, ten, RECOMMENDED, 10)
+    assert await service.trigger_spam_check_on_rejection(ten.id) is None
+
+    rate = await _sp(db_session)
+    await _requests(db_session, rate, RECOMMENDED, 4)
+    await _requests(db_session, rate, APPROVED, 1)
+    assert await service.trigger_spam_check_on_rejection(rate.id) is None
+    assert await _bans(db_session, ten) == [] and await _bans(db_session, rate) == []
+
+
+async def test_recommendation_still_counts_as_resolved(db_session):
+    """FAILURE CAUGHT (SVC-508): recommendations dropped from the denominator as
+    well. Then 4 recommendations + 1 plain rejection reads 1 of 1 = 100% and bans,
+    while it is really 1 of 5. And 4 plain + 1 recommendation must still ban
+    (4 of 5 = 80%)."""
+    service = ServiceRequestService(db_session)
+
+    mostly_recommended = await _sp(db_session)
+    await _requests(db_session, mostly_recommended, RECOMMENDED, 4)
+    await _requests(db_session, mostly_recommended, REJECTED, 1)
+    assert await service.trigger_spam_check_on_rejection(mostly_recommended.id) is None
+
+    mostly_rejected = await _sp(db_session)
+    await _requests(db_session, mostly_rejected, REJECTED, 4)
+    await _requests(db_session, mostly_rejected, RECOMMENDED, 1)
+    ban = await service.trigger_spam_check_on_rejection(mostly_rejected.id)
+    assert ban is not None
+    assert ban.reason == "Spam detection: 4 of 5 resolved requests rejected"
 
 
 async def test_rate_needs_five_resolved_and_ignores_pending(db_session):

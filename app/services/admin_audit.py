@@ -153,6 +153,13 @@ AUDIT_FIELDS: dict[str, tuple[str, ...]] = {
         "resolved_by",
         "resolved_at",
     ),
+    # SVC-508: an admin's clear. The reason is the spam check's own text.
+    "sp_request_ban": (
+        "banned_until",
+        "reason",
+        "cleared_at",
+        "cleared_by",
+    ),
 }
 
 # Never in an audit row, whatever a caller passes. So is every ``*_encrypted``

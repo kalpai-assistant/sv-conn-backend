@@ -45,6 +45,7 @@ from app.schemas.admin_team import (
 )
 from app.services.admin_audit import AuditActor, audit_admin_action, snapshot
 from app.services.provider_service import effective_kyc_status, professional_display_name
+from app.services.service_request_service import active_sp_ban
 from app.services.team_service import ALREADY_ON_TEAM, PRO_NOT_FOUND, TeamService
 
 logger = logging.getLogger(__name__)
@@ -175,7 +176,8 @@ class AdminTeamService:
 
     async def provider(self, sp_user_id: uuid.UUID) -> AdminProviderDetail:
         """One owner: the row the search returns plus the SP page's aggregates
-        (SVC-427). 404 ``SP_NOT_FOUND``."""
+        (SVC-427) and their active service request ban (SVC-508). 404
+        ``SP_NOT_FOUND``."""
         row = (
             await self.db.execute(self._provider_rows_stmt().where(User.id == sp_user_id))
         ).first()
@@ -205,6 +207,7 @@ class AdminTeamService:
                 for sid, name, active in services
             ],
             bookings_30d=await self._booking_volume(sp_user_id),
+            active_ban=await active_sp_ban(self.db, sp_user_id),
         )
 
     async def _booking_volume(self, sp_user_id: uuid.UUID) -> AdminBookingVolume:

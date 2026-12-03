@@ -339,6 +339,7 @@ async def test_detail_splits_similar_hits_by_source_with_prices_and_sp_names(cli
         "phone": requester.phone,
         "kyc_status": "pending",
         "is_active": True,
+        "active_ban": None,
     }
     services = body["similar_services"]
     assert [s["service_id"] for s in services] == [str(exact.id), str(close.id)]
@@ -551,3 +552,35 @@ async def test_no_token_401_and_provider_403(client, db_session, auth_headers):
         assert (await client.get(path)).status_code == 401
         r = await client.get(path, headers=auth_headers(str(provider.id), "provider"))
         assert r.status_code == 403
+
+
+async def test_approved_detail_and_row_carry_the_created_services_category(client, db_session):
+    """FAILURE CAUGHT (SVC-508): an approved request without the created service's
+    category (the admin can't tell where it landed when approve moved it), or the
+    proposed category shown under that name; and a non-approved request with
+    anything but null there."""
+    headers = _session(await _admin(db_session))
+    sp = await _sp(db_session)
+    proposed, final = await _category(db_session), await _category(db_session)
+    service = await _service(db_session, final, f"Window cleaning {_tag()}")
+    approved = await _request(
+        db_session,
+        sp,
+        proposed,
+        status=ServiceRequestStatus.APPROVED,
+        created_service_id=service.id,
+    )
+    pending = await _request(db_session, sp, proposed)
+
+    body = await _detail(client, headers, approved)
+    assert body["category_name"] == proposed.name
+    assert body["created_service_category_id"] == str(final.id)
+    assert body["created_service_category_name"] == final.name
+    open_body = await _detail(client, headers, pending)
+    assert open_body["created_service_category_id"] is None
+    assert open_body["created_service_category_name"] is None
+
+    rows = {r["id"]: r for r in await _all_pages(client, headers, status="all")}
+    assert rows[str(approved.id)]["created_service_category_name"] == final.name
+    assert rows[str(approved.id)]["category_name"] == proposed.name
+    assert rows[str(pending.id)]["created_service_category_name"] is None

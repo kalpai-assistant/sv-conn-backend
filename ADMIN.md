@@ -81,7 +81,7 @@ this table and fails if a new `/admin` route isn't in it.
 | Roles | Routes |
 |---|---|
 | admin, ops, support | `GET /admin/providers/kyc/pending`, `/providers/kyc/pending/count`, `/providers/{id}/kyc`, `/pros/{id}/kyc`, `/bookings`, `/bookings/{id}`, `/bookings/{id}/timeline`, `/providers`, `/providers/{id}`, `/providers/{id}/team`, `/providers/{id}/invites`, `/pros`, `/pros/{id}`, `/actions`, `/providers/pending-settlements`, `/providers/{id}/payouts`, `/providers/{id}/payout-bookings`, `/payouts/providers`, `/payouts/export.csv`, `/pricing/categories`, `/pricing/config`, `/coupons`, `/coupons/{code}`, `/catalog`, `/catalog/categories/{id}`, `/catalog/services/{id}`, `/disputes`, `/disputes/bookings/{id}`, `/service-requests`, `/service-requests/count`, `/service-requests/{id}` (SVC-440); `POST /admin/disputes`, `/disputes/{id}/review`, `/disputes/{id}/resolve` (SVC-431; support's refunds are capped); the support console (SVC-433): `GET /admin/support/lookup`, `/support/customers/{id}`, `/bookings/{id}/notes`, `/bookings/{id}/eligible-pros`; `POST /admin/bookings/{id}/notes`, `/bookings/{id}/contacted`, `/bookings/{id}/retry-dispatch`, `/bookings/{id}/reassign-pro` |
-| admin, ops | `POST /admin/providers/{id}/kyc/verify` + `reject`, `POST /admin/pros/{id}/kyc/verify` + `reject`, `POST /admin/bookings/{id}/cancel`, `POST /admin/providers/{id}/payout` + `requeue-failed`, `POST /admin/pros/{id}/force-remove` + `reassign` (team edits, SVC-427), `POST /services`, `PATCH` + `DELETE /services/{id}`, `PATCH /admin/pricing/categories/{id}` + `/pricing/config/{key}` (SVC-428), `POST /admin/coupons`, `PATCH /admin/coupons/{code}`, `POST /admin/coupons/{code}/deactivate` + `activate` (SVC-429), `POST /admin/catalog/categories` + `/catalog/services`, `PATCH /admin/catalog/categories/{id}` + `/catalog/services/{id}`, `POST .../deactivate` + `activate` on both (SVC-430), `POST /admin/catalog/services/{id}/variants`, `PATCH .../variants/{id}`, `POST .../variants/{id}/deactivate` + `activate`, `GET .../variants/{id}/price-impact` (SVC-481), `GET /admin/analytics/overview` + `/analytics/supply` (read-only dashboards, SVC-432), `GET /admin/analytics/service-requests` (SVC-443), `GET /admin/service-requests/service-search`, `POST /admin/service-requests/{id}/reject` + `reject-with-recommendation` (SVC-442), `POST /admin/service-requests/{id}/approve` (SVC-441) |
+| admin, ops | `POST /admin/providers/{id}/kyc/verify` + `reject`, `POST /admin/pros/{id}/kyc/verify` + `reject`, `POST /admin/bookings/{id}/cancel`, `POST /admin/providers/{id}/payout` + `requeue-failed`, `POST /admin/pros/{id}/force-remove` + `reassign` (team edits, SVC-427), `POST /services`, `PATCH` + `DELETE /services/{id}`, `PATCH /admin/pricing/categories/{id}` + `/pricing/config/{key}` (SVC-428), `POST /admin/coupons`, `PATCH /admin/coupons/{code}`, `POST /admin/coupons/{code}/deactivate` + `activate` (SVC-429), `POST /admin/catalog/categories` + `/catalog/services`, `PATCH /admin/catalog/categories/{id}` + `/catalog/services/{id}`, `POST .../deactivate` + `activate` on both (SVC-430), `POST /admin/catalog/services/{id}/variants`, `PATCH .../variants/{id}`, `POST .../variants/{id}/deactivate` + `activate`, `GET .../variants/{id}/price-impact` (SVC-481), `GET /admin/analytics/overview` + `/analytics/supply` (read-only dashboards, SVC-432), `GET /admin/analytics/service-requests` (SVC-443), `GET /admin/service-requests/service-search`, `POST /admin/service-requests/{id}/reject` + `reject-with-recommendation` (SVC-442), `POST /admin/service-requests/{id}/approve` (SVC-441), `POST /admin/service-requests/sps/{sp_user_id}/clear-ban` (SVC-508) |
 | admin, support | `GET /admin/users` |
 | admin | `GET /admin/audit`, `/audit/filters`, `PATCH /admin/users/{id}/deactivate`, `POST /admin/providers/{id}/payout/requeue-reversed` (a reversal is a compliance signal, SVC-426), `POST /admin/app-versions/{platform}/release` (also the CI token) |
 
@@ -262,8 +262,8 @@ detail. Rules live in `app/services/admin_variant_service.py`.
 ## Service requests (SVC-440)
 
 The review queue for SPs' proposed catalog services (`service_requests`, SVC-436).
-Every role reads. The two rejects and the picker's catalog search (SVC-442) and
-approve (SVC-441) are admin + ops only, and support gets 403, so the console shows
+Every role reads. The two rejects and the picker's catalog search (SVC-442),
+approve (SVC-441) and clear ban (SVC-508) are admin + ops only, and support gets 403, so the console shows
 support a read-only line.
 
 `GET /admin/service-requests` lists requests and `GET /admin/service-requests/count`
@@ -283,8 +283,13 @@ Anything else is a 422. The row id breaks ties in every sort. A list row:
 ```json
 {"id": "…", "status": "PENDING", "proposed_name": "Window cleaning",
  "category_id": "…", "category_name": "Cleaning", "sp_user_id": "…",
- "sp_display_name": "Rakesh Services", "created_at": "2026-11-26T09:30:00Z"}
+ "sp_display_name": "Rakesh Services", "created_at": "2026-11-26T09:30:00Z",
+ "created_service_category_name": null}
 ```
+
+`created_service_category_name` (SVC-508) is the category of the service an approve
+created, which the admin may have changed from the proposed one; null unless
+`APPROVED`.
 
 `status` is the stored value: `PENDING`, `APPROVED`, `REJECTED_WITH_REASON` or
 `REJECTED_WITH_RECOMMENDATION`. An SP's display name is the business name, else the
@@ -301,10 +306,11 @@ nothing on an SP stores one.
  "category_id": "…", "category_name": "Cleaning", "created_at": "…",
  "sp": {"user_id": "…", "display_name": "Rakesh Services",
         "business_name": "Rakesh Services", "name": "Rakesh", "phone": "+9198…",
-        "kyc_status": "submitted", "is_active": true},
+        "kyc_status": "submitted", "is_active": true, "active_ban": null},
  "rejection_reason": null, "recommended_service_id": null,
  "recommended_service_name": null, "created_service_id": null,
- "created_service_name": null, "resolved_at": null,
+ "created_service_name": null, "created_service_category_id": null,
+ "created_service_category_name": null, "resolved_at": null,
  "similar_services": [{"service_id": "…", "service_name": "Window & glass cleaning",
    "category_name": "Cleaning", "score": 0.78, "base_price": 499.0, "price_unit": "PER_VISIT"}],
  "similar_pending": [{"request_id": "…", "proposed_name": "Window washing",
@@ -329,6 +335,11 @@ nothing on an SP stores one.
   review), `verified` or `rejected`. `sp.is_active` is false when the account is
   deactivated (`users.is_active`) or deleted (`users.deleted_at`). Approve reads the
   same two facts (SVC-441).
+- `sp.active_ban` (SVC-508) is `{"banned_until", "reason"}` while the SP is banned
+  from submitting (not cleared, not expired), else null. `GET /admin/providers/{id}`
+  returns the same `active_ban`.
+- `created_service_category_id` / `_name` (SVC-508): the created service's category;
+  null unless `APPROVED`.
 
 ### Rejecting (SVC-442)
 
@@ -347,7 +358,10 @@ no second fetch.
   call writes nothing: no resolution, no audit row, no ban.
 - **One transaction:** the request row is locked, the resolution written
   (`resolved_by` = the admin, `resolved_at` = Postgres `now()`), then SVC-436's spam
-  check runs on the SP (both kinds count, and it may ban the SP from submitting),
+  check runs on the SP (it may ban the SP from submitting). Only a plain
+  rejection counts as rejected; a rejection with a recommendation counts as
+  resolved but not rejected (SVC-508), so adopting a suggestion never moves an SP
+  toward a ban,
   then the audit row, then the commit.
 - **Audit:** target type `service_request`, target id the request; actions
   `service_request.reject` (reason = the reason) and `service_request.reject_recommend` (no reason);
@@ -406,6 +420,32 @@ with the updated detail (`status` `APPROVED`, `created_service_id` +
   `details` `{"service_id", "commission_pct" (a number), "sp_added" (bool),
   "sp_kyc_status"}`.
 - **No push yet.** SVC-439 adds the SP's notification for every resolution.
+
+### Clearing a ban (SVC-508)
+
+`POST /admin/service-requests/sps/{sp_user_id}/clear-ban`, no body, ends the SP's
+active service request ban now. Returns 200:
+
+```json
+{"sp_user_id": "…", "ban_id": "…", "banned_until": "…", "reason": "Spam detection: …",
+ "cleared_at": "…", "cleared_by": "…"}
+```
+
+- **Errors:** 404 `PROVIDER_NOT_FOUND` (no SP with that id); 409 `SP_BAN_NOT_ACTIVE`
+  (never banned, expired, or already cleared). support gets 403. A refused call
+  writes nothing.
+- **One transaction:** the SP's `provider_profiles` row is locked (the spam check's
+  lock), every active ban is read `FOR UPDATE` and gets `cleared_at` = Postgres
+  `now()` and `cleared_by` = the admin, then the audit rows, then the commit. After
+  it the SP can submit again, and the next ban counts only requests resolved after
+  the clear.
+- **Audit:** `sp_request_ban.clear`, target type `sp_request_ban`, target id the ban,
+  `sp_user_id` = the SP, before/after `banned_until`, `reason`, `cleared_at`,
+  `cleared_by`. It is in the admin-only audit log (`GET /admin/audit`), not in the SP
+  page's history: `GET /admin/actions` lists only the three team actions, because
+  support reads it (SVC-423).
+- **After the commit:** the analytics view refresh is enqueued, best effort (a broker
+  error is logged, the clear still returns 200).
 
 `GET /admin/service-requests/service-search?q=window&limit=20` is the recommend
 picker's search: active services in any category, ranked by pg_trgm
@@ -559,7 +599,9 @@ changing a column a view reads now covers `service_requests`, `sp_request_bans` 
   most first (ties by name), top 10, with the category's name and its parent (tile)
   name; `parent_name` is null for a level-1 category.
 - **Spam-flagged SPs:** distinct SPs with a ban where `cleared_at` is null and
-  `banned_until > as_of`. A count only; the ban list isn't here.
+  `banned_until > as_of`. A count only; the ban list isn't here. A clear (SVC-508)
+  enqueues a view refresh, so it shows within a refresh rather than at the next
+  15-min beat.
 - **Similarity hit rate:** `service_request.submitted` events per IST week of their
   `created_at` (`submitted`), those with `shown_hits ≥ 1` (`with_hits`) and
   `hit_rate` = with_hits / submitted, null with none. Counted from the deployment

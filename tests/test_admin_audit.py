@@ -26,7 +26,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 import structlog
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import create_engine, select, text
+from sqlalchemy import create_engine, func, select, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from starlette.requests import Request
@@ -54,6 +54,7 @@ from app.models.provider_profile import KYCStatus, ProviderProfile
 from app.models.service import Service
 from app.models.service_request import ServiceRequest
 from app.models.service_variant import ServiceVariant
+from app.models.sp_request_ban import SpRequestBan
 from app.models.user import AdminRole, User
 from app.services.admin_audit import (
     AUDIT_FIELDS,
@@ -109,6 +110,7 @@ RECORD_MODELS = {
     "service_variant": ServiceVariant,
     "commission_change": CommissionChange,
     "service_request": ServiceRequest,
+    "sp_request_ban": SpRequestBan,
 }
 
 
@@ -941,6 +943,28 @@ async def _pending_service_request(db):
     return sp, category, await _seed_service_request(db, sp, category)
 
 
+async def _sp_request_ban_clear(db) -> Case:
+    sp = await _request_sp(db)
+    now = await db.scalar(select(func.now()))
+    ban = SpRequestBan(
+        sp_id=sp.id, banned_until=now + timedelta(days=30), reason="Spam detection: 5 of 5"
+    )
+    db.add(ban)
+    await db.flush()
+    return Case(
+        url=f"{A}/service-requests/sps/{sp.id}/clear-ban",
+        action="sp_request_ban.clear",
+        target_type="sp_request_ban",
+        target_id=ban.id,
+        # Carried so the row is the SP's, even though GET /admin/actions (the SP
+        # page's history) lists only the team actions (SVC-423): admin-only audit log.
+        sp_user_id=sp.id,
+        before={"cleared_at": None, "cleared_by": None, "reason": "Spam detection: 5 of 5"},
+        after={"reason": "Spam detection: 5 of 5"},
+        details={},
+    )
+
+
 async def _service_request_reject(db) -> Case:
     sp, _, request = await _pending_service_request(db)
     return Case(
@@ -1066,6 +1090,7 @@ AUDITED_WRITE_ROUTES = {
         "/admin/service-requests/{request_id}/reject-with-recommendation",
     ): _service_request_recommend,
     ("POST", "/admin/service-requests/{request_id}/approve"): _service_request_approve,
+    ("POST", "/admin/service-requests/sps/{sp_user_id}/clear-ban"): _sp_request_ban_clear,
 }
 
 
@@ -1081,7 +1106,7 @@ def test_every_admin_write_route_has_an_audit_case():
             if is_admin or path.startswith("/services"):
                 found.add((method, path))
     assert found == set(AUDITED_WRITE_ROUTES)
-    assert len(found) == 45
+    assert len(found) == 46
 
 
 @pytest.fixture
@@ -1114,6 +1139,10 @@ def no_broker():
         ),
         patch(
             "app.tasks.notification_tasks.send_kyc_rejected_notification.delay",
+            return_value=fake_task,
+        ),
+        patch(
+            "app.tasks.analytics_tasks.refresh_analytics_views.delay",
             return_value=fake_task,
         ),
     ):

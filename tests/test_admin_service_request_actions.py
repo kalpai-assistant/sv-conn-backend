@@ -11,6 +11,7 @@ import random
 import string
 import uuid
 from datetime import UTC, datetime, timedelta
+from unittest.mock import patch
 
 import pytest
 from sqlalchemy import func, select
@@ -20,7 +21,7 @@ from app.models.service_request import ServiceRequest, ServiceRequestStatus
 from app.models.sp_request_ban import SpRequestBan
 from app.models.user import AdminRole
 from app.services.admin_service_request_actions import SERVICE_SEARCH_MIN_SCORE
-from app.services.service_request_service import BAN_DAYS
+from app.services.service_request_service import BAN_DAYS, ServiceRequestService
 from tests.test_admin_console_auth import _admin, _session
 from tests.test_admin_service_requests import (
     REVIEWED_DESCRIPTION,
@@ -294,14 +295,16 @@ async def test_refused_actions_write_no_audit_row_and_no_ban(client, db_session)
 
 
 async def _sp_one_short_of_a_ban(db, category):
-    """4 resolved, all rejected: the next rejection makes 5 of 5 (> 70%), a ban."""
+    """4 resolved, all plainly rejected: the next rejection of either kind makes
+    at least 4 of 5 (> 70%), a ban. Plain, because recommendations don't count
+    toward a ban (SVC-508)."""
     sp = await _sp(db)
     for _ in range(4):
         await _request(
             db,
             sp,
             category,
-            status=ServiceRequestStatus.REJECTED_WITH_RECOMMENDATION,
+            status=ServiceRequestStatus.REJECTED_WITH_REASON,
             resolved_at=datetime.now(UTC) - timedelta(days=1),
         )
     return sp
@@ -309,8 +312,9 @@ async def _sp_one_short_of_a_ban(db, category):
 
 @pytest.mark.parametrize("kind", [REJECT, RECOMMEND])
 async def test_rejection_crossing_the_spam_threshold_bans_and_audits_it(client, db_session, kind):
-    """FAILURE CAUGHT: the spam check wired into only one rejection kind (the
-    ticket's AC: both count), or the ban not reaching the audit row's details."""
+    """FAILURE CAUGHT: the spam check wired into only one rejection kind (both
+    run it; since SVC-508 a recommendation counts as resolved, not rejected, and
+    4 of 5 still bans), or the ban not reaching the audit row's details."""
     admin = await _admin(db_session)
     category = await _category(db_session)
     sp = await _sp_one_short_of_a_ban(db_session, category)
@@ -547,3 +551,192 @@ def test_every_audit_action_and_target_type_fits_its_column():
     target_max = AdminAction.__table__.c.target_type.type.length
     assert [a for a in ADMIN_ACTIONS if len(a) > action_max] == []
     assert [t for t in ADMIN_ACTION_TARGET_TYPES if len(t) > target_max] == []
+
+
+# -- clear ban (SVC-508) --------------------------------------------------------
+
+REFRESH = "app.tasks.analytics_tasks.refresh_analytics_views.delay"
+
+
+async def _banned_sp(db, *, days_left: int = 20, cleared: bool = False):
+    sp = await _sp(db)
+    now = await db.scalar(select(func.now()))
+    ban = SpRequestBan(
+        sp_id=sp.id,
+        banned_until=now + timedelta(days=days_left),
+        reason="Spam detection: 5 of 5 resolved requests rejected",
+        cleared_at=now if cleared else None,
+    )
+    db.add(ban)
+    await db.flush()
+    return sp, ban
+
+
+async def _clear(client, admin, sp_id):
+    """``admin`` is the admin, or headers already built from one."""
+    headers = admin if isinstance(admin, dict) else _session(admin)
+    with patch(REFRESH) as refresh:
+        r = await client.post(f"{A}/sps/{sp_id}/clear-ban", headers=headers)
+    return r, refresh
+
+
+async def _reread_ban(db, ban_id) -> SpRequestBan:
+    return await db.scalar(
+        select(SpRequestBan)
+        .where(SpRequestBan.id == ban_id)
+        .execution_options(populate_existing=True)
+    )
+
+
+async def test_clear_ban_ends_the_active_ban_and_lets_the_sp_submit(client, db_session):
+    """FAILURE CAUGHT: the route doesn't write cleared_at / cleared_by, or writes
+    them while the submit check still refuses the SP (the ban the admin
+    "cleared" goes on for 30 days)."""
+    admin = await _admin(db_session)
+    admin_id, headers = admin.id, _session(admin)
+    sp, ban = await _banned_sp(db_session)
+    sp_id, ban_id = sp.id, ban.id
+    await db_session.commit()
+    assert (await ServiceRequestService(db_session).can_sp_submit_request(sp_id)).allowed is False
+    await db_session.rollback()  # drop the check's row lock before the route locks it
+
+    r, _ = await _clear(client, headers, sp_id)
+
+    assert r.status_code == 200, r.text
+    body = r.json()
+    saved = await _reread_ban(db_session, ban_id)
+    assert saved.cleared_at is not None and saved.cleared_by == admin_id
+    assert body["ban_id"] == str(ban_id) and body["cleared_by"] == str(admin_id)
+    assert body["sp_user_id"] == str(sp_id)
+    assert (await ServiceRequestService(db_session).can_sp_submit_request(sp_id)).allowed is True
+
+
+@pytest.mark.parametrize("state", ["never", "expired", "cleared"])
+async def test_clear_ban_without_an_active_ban_is_409_and_writes_nothing(client, db_session, state):
+    """FAILURE CAUGHT: a 200 and an audit row for an SP who isn't banned (never
+    banned, expired, or already cleared: a double click), or an expired ban
+    stamped cleared later than it really ended."""
+    admin = await _admin(db_session)
+    if state == "never":
+        sp, ban = await _sp(db_session), None
+    else:
+        sp, ban = await _banned_sp(
+            db_session, days_left=-1 if state == "expired" else 20, cleared=state == "cleared"
+        )
+    before = ban.cleared_at if ban else None
+    await db_session.commit()
+
+    r, refresh = await _clear(client, admin, sp.id)
+
+    assert r.status_code == 409, r.text
+    assert r.json()["code"] == "SP_BAN_NOT_ACTIVE"
+    if ban:
+        assert (await _reread_ban(db_session, ban.id)).cleared_at == before
+        assert await _audit_rows(db_session, ban.id) == []
+    refresh.assert_not_called()
+
+
+async def test_clear_ban_for_a_non_sp_is_404(client, db_session):
+    """FAILURE CAUGHT: an unknown or non-SP id answered with 409 or a 500."""
+    admin = await _admin(db_session)
+    r, _ = await _clear(client, admin, uuid.uuid4())
+    assert r.status_code == 404, r.text
+    assert r.json()["code"] == "PROVIDER_NOT_FOUND"
+
+
+async def test_clear_ban_refused_for_support(client, db_session):
+    """FAILURE CAUGHT: the admin + ops dependency left off the route, so support
+    (read-only on service requests) can lift bans."""
+    support = await _admin(db_session, AdminRole.SUPPORT)
+    sp, ban = await _banned_sp(db_session)
+    await db_session.commit()
+
+    r, _ = await _clear(client, support, sp.id)
+
+    assert r.status_code == 403, r.text
+    assert (await _reread_ban(db_session, ban.id)).cleared_at is None
+
+
+async def test_clear_ban_then_next_ban_counts_only_later_requests(client, db_session):
+    """FAILURE CAUGHT: the route's clear time not being what the spam check's
+    window reads (a Python clock, or cleared_at unset), so the 10 rejections
+    behind the old ban re-ban the SP on their very next one."""
+    admin = await _admin(db_session)
+    sp, _ = await _banned_sp(db_session)
+    category = await _category(db_session)
+    for _ in range(10):
+        await _request(
+            db_session,
+            sp,
+            category,
+            status=ServiceRequestStatus.REJECTED_WITH_REASON,
+            resolved_at=datetime.now(UTC) - timedelta(days=1),
+        )
+    await db_session.commit()
+
+    r, _ = await _clear(client, admin, sp.id)
+    assert r.status_code == 200, r.text
+
+    async def reject_one():
+        await _request(
+            db_session,
+            sp,
+            category,
+            status=ServiceRequestStatus.REJECTED_WITH_REASON,
+            resolved_at=await db_session.scalar(select(func.now())),
+        )
+        return await ServiceRequestService(db_session).trigger_spam_check_on_rejection(sp.id)
+
+    for _ in range(4):
+        assert await reject_one() is None  # 4 since the clear: under the 5 minimum
+    ban = await reject_one()
+    assert ban is not None
+    assert ban.reason == "Spam detection: 5 of 5 resolved requests rejected"
+
+
+async def test_clear_ban_enqueues_an_analytics_refresh_and_survives_a_broker_error(
+    client, db_session
+):
+    """FAILURE CAUGHT: no refresh, so the dashboard's spam-flagged count stays
+    stale for up to 15 min (a materialized view); or a broker error after the
+    commit surfacing as a 500 for a clear that was saved."""
+    admin = await _admin(db_session)
+    sp, ban = await _banned_sp(db_session)
+    other, other_ban = await _banned_sp(db_session)
+    await db_session.commit()
+
+    r, refresh = await _clear(client, admin, sp.id)
+    assert r.status_code == 200, r.text
+    refresh.assert_called_once_with()
+
+    with patch(REFRESH, side_effect=ConnectionError("broker down")):
+        r = await client.post(f"{A}/sps/{other.id}/clear-ban", headers=_session(admin))
+    assert r.status_code == 200, r.text
+    assert (await _reread_ban(db_session, other_ban.id)).cleared_at is not None
+
+
+async def test_detail_shows_the_sps_active_ban_until_cleared(client, db_session):
+    """FAILURE CAUGHT: the ban invisible to the admin (the E2E finding: nowhere
+    in the console showed it), or still shown once cleared. The request detail
+    and the SP page read one helper, so both are checked."""
+    admin = await _admin(db_session)
+    sp, ban = await _banned_sp(db_session)
+    request = await _request(db_session, sp, await _category(db_session))
+    await db_session.commit()
+    headers = _session(admin)
+
+    detail = (await client.get(f"{A}/{request.id}", headers=headers)).json()
+    provider = (await client.get(f"/api/v1/admin/providers/{sp.id}", headers=headers)).json()
+    expected = {"banned_until": ban.banned_until, "reason": ban.reason}
+    for body in (detail["sp"], provider):
+        got = body["active_ban"]
+        assert datetime.fromisoformat(got["banned_until"]) == expected["banned_until"]
+        assert got["reason"] == expected["reason"]
+
+    r, _ = await _clear(client, admin, sp.id)
+    assert r.status_code == 200, r.text
+
+    detail = (await client.get(f"{A}/{request.id}", headers=headers)).json()
+    provider = (await client.get(f"/api/v1/admin/providers/{sp.id}", headers=headers)).json()
+    assert detail["sp"]["active_ban"] is None
+    assert provider["active_ban"] is None

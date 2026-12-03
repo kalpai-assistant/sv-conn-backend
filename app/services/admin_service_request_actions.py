@@ -29,6 +29,15 @@ the service is still created. No ``sp_service_pricing`` row (option C): the SP
 sets their price in the SP app, like any other service. No spam check: it is
 for rejections only.
 
+**Clear ban (SVC-508), one transaction:** lock the SP's ``provider_profiles`` row
+(404 ``PROVIDER_NOT_FOUND`` if none), the same lock the spam check takes, so a
+rejection landing at the same moment can't re-ban mid-clear; read every active
+ban ``FOR UPDATE`` (409 ``SP_BAN_NOT_ACTIVE`` if none); set ``cleared_at`` to
+Postgres ``now()`` and ``cleared_by``; audit each; the route commits. There is
+normally one active row (a second trigger extends it), but every active one is
+cleared, so the SP is never left banned after a 200. ``cleared_at`` is what
+``_last_ban_end`` reads, so the next ban counts only requests resolved after it.
+
 **Search** uses ``word_similarity()``, not the SVC-437 detector's
 ``similarity()``: a typed prefix scores high against one word of a name
 ("win" vs "Window cleaning" is 0.75; ``similarity()`` gives 0.18). A multi-word
@@ -49,15 +58,21 @@ from app.models.provider_service import ProviderService as ProviderServiceModel
 from app.models.service import Service
 from app.models.service_request import ServiceRequest, ServiceRequestStatus
 from app.models.service_variant import ServiceVariant
+from app.models.sp_request_ban import SpRequestBan
 from app.models.user import User
 from app.schemas.admin_catalog import AdminServiceCreate
-from app.schemas.admin_service_request import AdminServiceSearchHit, ServiceRequestApproveBody
+from app.schemas.admin_service_request import (
+    AdminServiceSearchHit,
+    AdminSpBanCleared,
+    ServiceRequestApproveBody,
+)
 from app.services.admin_audit import AuditActor, audit_admin_action, snapshot
 from app.services.admin_catalog_service import AdminCatalogService
 from app.services.admin_service_request_service import (
     RecommendedServiceInvalid,
     ServiceRequestNotFound,
     ServiceRequestNotPending,
+    SpBanNotActive,
     sp_account_active,
 )
 
@@ -65,7 +80,7 @@ from app.services.admin_service_request_service import (
 # imported, not copied, so the two can't drift.
 from app.services.admin_variant_service import _commission_pct
 from app.services.commission import split_at_pct
-from app.services.service_request_service import ServiceRequestService
+from app.services.service_request_service import ServiceRequestService, _active
 
 # Measured on the real catalog (363 names): 0.5 drops real hits ("sofa shampoo"
 # → Sofa cleaning is 0.42), 0.3 floods ("ac" → 75 rows). A product number, not config.
@@ -153,6 +168,47 @@ class AdminServiceRequestActions:
             },
         )
         return request
+
+    async def clear_ban(self, actor: AuditActor, sp_user_id: uuid.UUID) -> AdminSpBanCleared:
+        service = ServiceRequestService(self.db)
+        await service._lock_sp(sp_user_id)
+        now = await self.db.scalar(select(func.now()))
+        bans = list(
+            (
+                await self.db.execute(
+                    select(SpRequestBan)
+                    .where(SpRequestBan.sp_id == sp_user_id, *_active(now))
+                    .order_by(SpRequestBan.banned_until.desc())
+                    .with_for_update()
+                )
+            ).scalars()
+        )
+        if not bans:
+            raise SpBanNotActive()
+        for ban in bans:
+            before = snapshot("sp_request_ban", ban)
+            ban.cleared_at = now
+            ban.cleared_by = actor.admin_id
+            await self.db.flush()
+            await audit_admin_action(
+                self.db,
+                actor,
+                action="sp_request_ban.clear",
+                target_type="sp_request_ban",
+                target_id=ban.id,
+                before=before,
+                after=snapshot("sp_request_ban", ban),
+                sp_user_id=sp_user_id,
+            )
+        latest = bans[0]
+        return AdminSpBanCleared(
+            sp_user_id=sp_user_id,
+            ban_id=latest.id,
+            banned_until=latest.banned_until,
+            reason=latest.reason,
+            cleared_at=now,
+            cleared_by=actor.admin_id,
+        )
 
     async def search_services(self, q: str, limit: int) -> list[AdminServiceSearchHit]:
         q = q.strip()
