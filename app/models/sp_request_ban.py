@@ -6,8 +6,10 @@ there is deliberately no unique on ``sp_id``. A ban is **active** while
 ``cleared_at`` if an admin cleared it early, else at ``banned_until``. A second
 trigger while a ban is active extends that row instead of adding one.
 
-Written only by ``ServiceRequestService.trigger_spam_check_on_rejection``; the
-admin clear endpoint is a later story.
+Written by ``ServiceRequestService.trigger_spam_check_on_rejection`` (a new or
+extended ban) and by the admin's clear, ``POST
+/admin/service-requests/sps/{sp_user_id}/clear-ban`` (SVC-508), which sets
+``cleared_at`` / ``cleared_by``.
 """
 
 import uuid

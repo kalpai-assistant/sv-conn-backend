@@ -11,7 +11,12 @@ Two helpers, both called by later stories, never by a route directly:
   limiter also returns 429, so a client must tell them apart by ``code``.
 * ``trigger_spam_check_on_rejection``: SA5-SA7 call it after writing a
   rejection. It runs on rejection, not on submission, so an SP is never banned
-  mid-submit.
+  mid-submit. Only plain rejections count toward it (SVC-508).
+
+SVC-508 adds ``active_sp_ban``, the SP's active ban as the admin sees it (the
+request detail and the SP page). An admin's clear
+(``AdminServiceRequestActions.clear_ban``) sets ``cleared_at``, which ends the
+ban and starts a fresh window here.
 
 **Locking.** Both lock the SP's ``provider_profiles`` row (``FOR UPDATE``), so
 two concurrent submits can't both see 4 PENDING and make 6, and two concurrent
@@ -42,8 +47,9 @@ from app.models.category import Category
 from app.models.provider_profile import ProviderProfile
 from app.models.provider_service import ProviderService as ProviderServiceModel
 from app.models.service import Service
-from app.models.service_request import REJECTED_STATUSES, ServiceRequest, ServiceRequestStatus
+from app.models.service_request import ServiceRequest, ServiceRequestStatus
 from app.models.sp_request_ban import SpRequestBan
+from app.schemas.admin_service_request import AdminSpActiveBan
 from app.schemas.catalog_similarity import SimilarityHitResponse
 from app.schemas.service_request import (
     ServiceRequestSubmit,
@@ -65,7 +71,11 @@ BAN_DAYS = 30
 SP_REQUEST_BANNED = "SP_REQUEST_BANNED"
 REQUEST_QUOTA_EXCEEDED = "REQUEST_QUOTA_EXCEEDED"
 
-_REJECTED = [s.value for s in REJECTED_STATUSES]
+# SVC-508: only a plain rejection counts toward the spam ban. A rejection with a
+# recommendation means "this already exists", not spam, so it counts as resolved
+# but not as rejected. Deliberately not REJECTED_STATUSES: that tuple is also the
+# admin list's "rejected" filter, which keeps both kinds.
+_BAN_COUNTED = [ServiceRequestStatus.REJECTED_WITH_REASON.value]
 
 # SVC-438: submit refuses a catalog service this close, unless the SP confirmed
 # "mine is different". Much stricter than the detector's inline 0.3 / 0.4.
@@ -445,8 +455,9 @@ class ServiceRequestService:
         Only requests resolved after the SP's most recent *ended* ban count, so a
         ban that ended (cleared, or expired) gives a fresh start. Within that
         window, ban if rejected >= 10, or if resolved >= 5 and
-        rejected / resolved > 0.7. Resolved = APPROVED + both REJECTED_*.
-        PENDING never counts.
+        rejected / resolved > 0.7. Rejected = REJECTED_WITH_REASON only (SVC-508);
+        resolved = APPROVED + both REJECTED_*, so a recommendation lowers the
+        rate. PENDING never counts.
 
         A new ban runs 30 days. If a ban is already active, its ``banned_until``
         moves to the later of the two, and no row is added.
@@ -459,7 +470,7 @@ class ServiceRequestService:
         now = await self._now()
 
         window_start = await self._last_ban_end(sp_id, now)
-        is_rejected = ServiceRequest.status.in_(_REJECTED)
+        is_rejected = ServiceRequest.status.in_(_BAN_COUNTED)
         conditions = [
             ServiceRequest.sp_id == sp_id,
             ServiceRequest.status != ServiceRequestStatus.PENDING.value,
@@ -568,6 +579,21 @@ def _list_item(
         adopted_at=request.adopted_at,
         archived=archived,
     )
+
+
+async def active_sp_ban(db: AsyncSession, sp_id: uuid.UUID) -> AdminSpActiveBan | None:
+    """The SP's active request ban, or None (SVC-508). With more than one active
+    row (shouldn't happen: a second trigger extends), the one that ends last."""
+    now = await db.scalar(select(func.now()))
+    row = (
+        await db.execute(
+            select(SpRequestBan.banned_until, SpRequestBan.reason)
+            .where(SpRequestBan.sp_id == sp_id, *_active(now))
+            .order_by(SpRequestBan.banned_until.desc())
+            .limit(1)
+        )
+    ).first()
+    return AdminSpActiveBan(banned_until=row[0], reason=row[1]) if row else None
 
 
 def _active(now: datetime):

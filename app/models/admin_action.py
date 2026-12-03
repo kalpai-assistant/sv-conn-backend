@@ -54,6 +54,7 @@ ADMIN_ACTIONS = (
     "service_request.reject",
     "service_request.reject_recommend",
     "service_request.approve",
+    "sp_request_ban.clear",
 )
 ADMIN_ACTION_TARGET_TYPES = (
     "user",
@@ -69,6 +70,7 @@ ADMIN_ACTION_TARGET_TYPES = (
     "service_variant",
     "commission_change",
     "service_request",
+    "sp_request_ban",
 )
 
 USER_AGENT_MAX_LENGTH = 512

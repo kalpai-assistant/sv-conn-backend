@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 
 from app.models.booking import BookingStatus
 from app.models.provider_profile import KYCStatus
+from app.schemas.admin_service_request import AdminSpActiveBan
 
 _REASON = Field(..., min_length=3, max_length=500, examples=["Left the business in September"])
 
@@ -67,6 +68,8 @@ class AdminProviderDetail(AdminProviderRow):
     total_completed_jobs: int
     services: list[AdminProviderService]
     bookings_30d: AdminBookingVolume
+    # SVC-508: the SP's active service request ban, as on the request detail.
+    active_ban: AdminSpActiveBan | None
 
 
 class AdminTeamPro(BaseModel):

@@ -46,6 +46,7 @@ from app.schemas.admin_service_request import (
     ServiceRequestSort,
 )
 from app.services.catalog_similarity import CatalogSimilarityDetector
+from app.services.service_request_service import active_sp_ban
 
 SIMILARITY_FETCH_LIMIT = 50
 SIMILAR_PER_SECTION = 5
@@ -83,6 +84,18 @@ class RecommendedServiceInvalid(AppException):
         )
 
 
+class SpBanNotActive(AppException):
+    """SVC-508: clear-ban on an SP with no active ban (never banned, expired, or
+    already cleared)."""
+
+    def __init__(self):
+        super().__init__(
+            "This SP has no active ban",
+            status_code=status.HTTP_409_CONFLICT,
+            code="SP_BAN_NOT_ACTIVE",
+        )
+
+
 # The SP's name as the console shows it. Blank strings count as missing.
 SP_DISPLAY_NAME = func.coalesce(
     func.nullif(ProviderProfile.business_name, ""),
@@ -99,6 +112,7 @@ def sp_account_active(is_active: bool | None, deleted_at) -> bool:
 
 _RecommendedService = aliased(Service)
 _CreatedService = aliased(Service)
+_CreatedCategory = aliased(Category)
 
 
 def _status_clause(status_filter: ServiceRequestFilter) -> list:
@@ -155,8 +169,11 @@ class AdminServiceRequestService:
                 ServiceRequest.sp_id,
                 SP_DISPLAY_NAME,
                 ServiceRequest.created_at,
+                _CreatedCategory.name,
                 status_filter=status_filter,
             )
+            .outerjoin(_CreatedService, _CreatedService.id == ServiceRequest.created_service_id)
+            .outerjoin(_CreatedCategory, _CreatedCategory.id == _CreatedService.category_id)
             .order_by(*_order(sort))
             .offset((page - 1) * per_page)
             .limit(per_page)
@@ -171,6 +188,7 @@ class AdminServiceRequestService:
                 sp_user_id=row[5],
                 sp_display_name=row[6],
                 created_at=row[7],
+                created_service_category_name=row[8],
             )
             for row in (await self.db.execute(stmt)).all()
         ]
@@ -192,6 +210,8 @@ class AdminServiceRequestService:
                 SP_DISPLAY_NAME,
                 _RecommendedService.name,
                 _CreatedService.name,
+                _CreatedService.category_id,
+                _CreatedCategory.name,
                 ProviderProfile.kyc_status,
                 User.is_active,
                 User.deleted_at,
@@ -205,6 +225,7 @@ class AdminServiceRequestService:
                 _RecommendedService.id == ServiceRequest.recommended_service_id,
             )
             .outerjoin(_CreatedService, _CreatedService.id == ServiceRequest.created_service_id)
+            .outerjoin(_CreatedCategory, _CreatedCategory.id == _CreatedService.category_id)
             .where(ServiceRequest.id == request_id)
         )
         found = (await self.db.execute(stmt)).first()
@@ -219,6 +240,8 @@ class AdminServiceRequestService:
             display_name,
             recommended_name,
             created_name,
+            created_category_id,
+            created_category_name,
             kyc_status,
             user_active,
             deleted_at,
@@ -247,12 +270,15 @@ class AdminServiceRequestService:
                 phone=phone,
                 kyc_status=kyc_status,
                 is_active=sp_account_active(user_active, deleted_at),
+                active_ban=await active_sp_ban(self.db, request.sp_id),
             ),
             rejection_reason=request.rejection_reason,
             recommended_service_id=request.recommended_service_id,
             recommended_service_name=recommended_name,
             created_service_id=request.created_service_id,
             created_service_name=created_name,
+            created_service_category_id=created_category_id,
+            created_service_category_name=created_category_name,
             resolved_at=request.resolved_at,
             similar_services=similar_services,
             similar_pending=similar_pending,
