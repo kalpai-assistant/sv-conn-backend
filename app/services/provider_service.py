@@ -490,16 +490,13 @@ class ProviderService:
     async def subscribe_to_service(
         self, provider_user_id: uuid.UUID, service_id: uuid.UUID
     ) -> ProviderServiceModel:
-        profile = await self.get_profile(provider_user_id)
-        if profile is None:
-            raise UnauthorizedAction(
-                "Provider profile not found", code="PROVIDER_PROFILE_NOT_FOUND"
-            )
-        if profile.kyc_status != KYCStatus.VERIFIED:
-            raise UnauthorizedAction(
-                "Only verified providers can subscribe to services",
-                code="PROVIDER_NOT_VERIFIED",
-            )
+        """Any provider may pick services, KYC or not (SVC-507): onboarding asks
+        for services first, before KYC. That is safe because nothing matches
+        an SP on the subscription alone: every dispatch, listing and price path
+        also requires ``kyc_verified`` (``provider_matching._eligibility_stages``
+        and ``SERVED_STAGES``). The profile is created here if missing, as
+        ``GET /providers/me`` does, so a first tap can't race that call."""
+        await self.get_or_create_profile(provider_user_id)
 
         service = await self.db.get(Service, service_id)
         if service is None or not service.is_active:

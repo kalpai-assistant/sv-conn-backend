@@ -1,3 +1,4 @@
+import re
 from typing import Literal
 from uuid import UUID
 
@@ -11,6 +12,7 @@ from app.exceptions import AppException
 from app.models.user import User
 from app.routers.catalog import get_similarity_detector
 from app.schemas.booking import BookingOfferResponse
+from app.schemas.earnings_range import EarningsRangeResponse
 from app.schemas.market_insights import MarketInsightsResponse
 from app.schemas.provider import (
     EarningsByProResponse,
@@ -47,6 +49,7 @@ from app.schemas.team import (
 )
 from app.services.booking_service import BookingService
 from app.services.catalog_similarity import CatalogSimilarityDetector
+from app.services.earnings_range_service import EarningsRangeService
 from app.services.market_insights_service import MarketInsightsService
 from app.services.payout_service import PayoutService
 from app.services.provider_service import ProviderService
@@ -212,6 +215,31 @@ async def find_nearby_providers(
 ):
     rows = await ProviderService(db).find_nearby(lat=lat, lng=lng, radius_km=radius_km)
     return [NearbyProviderResponse(**row) for row in rows]
+
+
+_PINCODE = re.compile(r"[0-9]{6}")
+
+
+@router.get("/onboarding/earnings-range", response_model=EarningsRangeResponse)
+async def get_onboarding_earnings_range(
+    service_id: str | None = Query(None, description="The service the SP picked"),
+    pincode: str | None = Query(None, description="6-digit pincode of the device's location"),
+    current_user: User = Depends(require_role("provider")),
+    db: AsyncSession = Depends(get_db),
+    redis: AsyncRedis = Depends(get_redis),
+):
+    """What SPs offering the service in the pincode's city earn a month, as the
+    25th–75th percentile in whole rupees (SVC-507). ``confidence: "low"`` (with
+    0/0) when there's too little data, the city is unknown or the service
+    isn't active: the app then shows its placeholder. A missing or malformed
+    param is 400 ``INVALID_PARAMS``. Cached an hour per service and city."""
+    try:
+        parsed_service_id = UUID(service_id or "")
+    except ValueError:
+        parsed_service_id = None
+    if parsed_service_id is None or pincode is None or not _PINCODE.fullmatch(pincode):
+        raise AppException("service_id must be a UUID and pincode 6 digits", code="INVALID_PARAMS")
+    return await EarningsRangeService(db, redis).get_range(parsed_service_id, pincode)
 
 
 @router.get(

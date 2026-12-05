@@ -1,3 +1,4 @@
+from datetime import datetime
 from decimal import Decimal
 from functools import lru_cache
 from typing import Literal
@@ -184,6 +185,17 @@ class Settings(BaseSettings):
     BOOKING_LAST_CHANCE_SECONDS: int = 90
     CANCELLATION_FEE: float = 50.0
 
+    # SVC-507: the onboarding earnings range. Earnings before this instant were
+    # made at fixed platform prices, not SP-set ones, so they never count. The
+    # default is when SVC-406 (marketplace pricing, #291) reached main.
+    MARKETPLACE_PRICING_LIVE_AT: datetime = datetime.fromisoformat("2026-11-29T18:33:56+05:30")
+    # A city is the booking address's pincode prefix: there is no city field
+    # anywhere. JSON in the env, e.g. {"bangalore": ["560"], "pune": ["411"]}.
+    EARNINGS_CITY_PINCODE_PREFIXES: dict[str, list[str]] = {
+        "bangalore": ["560"],
+        "pune": ["411"],
+    }
+
     # SVC-178 (§11 Q3 resolved: flat ₹49, 100% to provider). Cancellation fee
     # deducted from the consumer's refund when the booking is cancelled after
     # a provider has accepted — the fee goes to the provider as compensation
@@ -317,6 +329,32 @@ class Settings(BaseSettings):
             raise ValueError(
                 f"BANK_PAYOUT_ABOVE_CAP_MODE must be one of {sorted(allowed)}, got {v!r}"
             )
+        return v
+
+    @field_validator("MARKETPLACE_PRICING_LIVE_AT")
+    @classmethod
+    def _validate_live_at_has_timezone(cls, v: datetime) -> datetime:
+        """An instant, not a wall-clock time: compared with aware datetimes."""
+        if v.tzinfo is None:
+            raise ValueError("MARKETPLACE_PRICING_LIVE_AT needs a UTC offset, e.g. +05:30")
+        return v
+
+    @field_validator("EARNINGS_CITY_PINCODE_PREFIXES")
+    @classmethod
+    def _validate_city_prefixes(cls, v: dict[str, list[str]]) -> dict[str, list[str]]:
+        """Each prefix is 1-6 digits, and no prefix starts another one (in any
+        city), so a pincode can never resolve to two cities."""
+        owners = [(prefix, city) for city, prefixes in v.items() for prefix in prefixes]
+        for prefix, city in owners:
+            if not (prefix.isascii() and prefix.isdigit() and 1 <= len(prefix) <= 6):
+                raise ValueError(f"EARNINGS_CITY_PINCODE_PREFIXES[{city!r}]: bad prefix {prefix!r}")
+        for i, (a, city_a) in enumerate(owners):
+            for b, city_b in owners[i + 1 :]:
+                if a.startswith(b) or b.startswith(a):
+                    raise ValueError(
+                        f"EARNINGS_CITY_PINCODE_PREFIXES: {a!r} ({city_a}) and "
+                        f"{b!r} ({city_b}) overlap"
+                    )
         return v
 
     class Config:
