@@ -19,6 +19,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import uuid
@@ -1498,13 +1499,18 @@ def test_svc_432_views_round_trip_and_refresh_on_a_fresh_db(scratch_db):
 
     from sqlalchemy.orm import sessionmaker
 
-    from app.analytics.views import CURRENT_VIEWS
+    from app.analytics.views import CURRENT_VIEWS, VIEWS_V1
     from app.tasks.analytics_tasks import refresh_analytics_views
 
     _alembic(scratch_db, "upgrade", BEFORE_SVC_432)
     assert _matviews(scratch_db) == {}
 
     _alembic(scratch_db, "upgrade", SVC_432)
+    assert set(_matviews(scratch_db)) == {v.name for v in VIEWS_V1}
+
+    # SVC-443 adds views in a later migration; the beat task refreshes all of
+    # CURRENT_VIEWS, so it runs at head.
+    _alembic(scratch_db, "upgrade", "head")
     views = _matviews(scratch_db)
     assert set(views) == {v.name for v in CURRENT_VIEWS}
     for name, (_, populated, indexes) in views.items():
@@ -1525,7 +1531,7 @@ def test_svc_432_views_round_trip_and_refresh_on_a_fresh_db(scratch_db):
     _alembic(scratch_db, "downgrade", BEFORE_SVC_432)
     assert _matviews(scratch_db) == {}
     _alembic(scratch_db, "upgrade", SVC_432)
-    assert set(_matviews(scratch_db)) == {v.name for v in CURRENT_VIEWS}
+    assert set(_matviews(scratch_db)) == {v.name for v in VIEWS_V1}
 
 
 def test_svc_432_migrated_views_match_create_all(scratch_db):
@@ -1548,6 +1554,37 @@ def test_svc_432_migrated_views_match_create_all(scratch_db):
         "create_all hook uses IF NOT EXISTS and keeps an old definition), or use "
         "a fresh test DB."
     )
+
+
+# --- SVC-443: service request analytics views ----------------------------------
+
+SVC_443 = "5c443a1b2d3e"
+BEFORE_SVC_443 = "1bcf8b1ed482"
+
+
+def test_svc_443_adds_only_its_views_and_round_trips(scratch_db):
+    """FAILURE CAUGHT: the SVC-443 migration drops or rebuilds the SVC-432 views
+    (their definitions change under a live dashboard), or its downgrade leaves
+    a view behind or takes an SVC-432 one with it."""
+    from app.analytics.views import VIEWS_SERVICE_REQUESTS_V1, VIEWS_V1
+
+    _alembic(scratch_db, "upgrade", BEFORE_SVC_443)
+    before = _matviews(scratch_db)
+    assert set(before) == {v.name for v in VIEWS_V1}
+
+    _alembic(scratch_db, "upgrade", SVC_443)
+    after = _matviews(scratch_db)
+    assert set(after) == {v.name for v in VIEWS_V1 + VIEWS_SERVICE_REQUESTS_V1}
+    assert {n: after[n] for n in before} == before
+    for v in VIEWS_SERVICE_REQUESTS_V1:
+        _, populated, indexes = after[v.name]
+        assert populated, v.name
+        assert any(i.startswith("CREATE UNIQUE INDEX") for i in indexes), v.name
+
+    _alembic(scratch_db, "downgrade", BEFORE_SVC_443)
+    assert _matviews(scratch_db) == before
+    _alembic(scratch_db, "upgrade", SVC_443)
+    assert set(_matviews(scratch_db)) == set(after)
 
 
 # --- SVC-433: support notes + bookings.dispatch_retried_at ---------------------------
@@ -2865,6 +2902,131 @@ def test_svc_484_creates_service_alerts_and_online_since_and_downgrade_drops_bot
     )
     assert _shape(scratch_db, "provider_profiles") == profiles_before
     assert {t: _shape(scratch_db, t) for t in referenced} == before
+
+
+# SVC-436: service_requests + sp_request_bans. Pinned like the others.
+SVC_436 = "6d50518b92ec"
+BEFORE_SVC_436 = "0e045a45bba2"  # SVC-486, main's head when the SVC-435 epic synced
+
+
+def _check_values(url: URL, table: str) -> dict[str, set[str]]:
+    """Each CHECK's name, and the quoted values its IN list allows."""
+    engine = create_engine(url)
+    try:
+        return {
+            c["name"]: set(re.findall(r"'(\w+)'", c["sqltext"]))
+            for c in inspect(engine).get_check_constraints(table)
+        }
+    finally:
+        engine.dispose()
+
+
+def test_svc_436_creates_both_tables_and_downgrade_drops_them(scratch_db):
+    """FAILURE CAUGHT: the migration drifting from the model (FK ondelete, the DESC
+    queue index, CHECK values out of step with the enums), a unique sneaking onto
+    sp_request_bans.sp_id (which would lose ban history), or a downgrade that
+    leaves a table behind."""
+    from app.models.price_unit import PriceUnit
+    from app.models.service_request import ServiceRequestStatus
+
+    _alembic(scratch_db, "upgrade", BEFORE_SVC_436)
+    views_before = _matviews(scratch_db)
+    _alembic(scratch_db, "upgrade", SVC_436)
+
+    requests = _shape(scratch_db, "service_requests")
+    assert requests["primary_key"] == ["id"]
+    assert sorted(fk[1:] for fk in requests["foreign_keys"]) == [
+        (("created_service_id",), "services", ("id",), None),
+        (("proposed_category_id",), "categories", ("id",), None),
+        (("recommended_service_id",), "services", ("id",), None),
+        (("resolved_by",), "users", ("id",), "SET NULL"),
+        (("sp_id",), "provider_profiles", ("user_id",), None),
+    ]
+    assert _check_values(scratch_db, "service_requests") == {
+        "ck_service_requests_status": {s.value for s in ServiceRequestStatus},
+        "ck_service_requests_proposed_price_unit": {u.value for u in PriceUnit},
+    }
+    engine = create_engine(scratch_db)
+    try:
+        indexes = {i["name"]: i for i in inspect(engine).get_indexes("service_requests")}
+    finally:
+        engine.dispose()
+    assert indexes["ix_service_requests_sp_id_status"]["column_names"] == ["sp_id", "status"]
+    queue = indexes["ix_service_requests_status_created_at"]
+    assert queue["column_names"] == ["status", "created_at"]
+    assert queue["column_sorting"] == {"created_at": ("desc",)}
+
+    bans = _shape(scratch_db, "sp_request_bans")
+    assert sorted(fk[1:] for fk in bans["foreign_keys"]) == [
+        (("cleared_by",), "users", ("id",), "SET NULL"),
+        (("sp_id",), "provider_profiles", ("user_id",), None),
+    ]
+    # One row per ban: nothing unique but the id.
+    assert bans["unique_constraints"] == []
+    assert bans["indexes"] == [("ix_sp_request_bans_sp_id", ("sp_id",), False, "None")]
+    assert _matviews(scratch_db) == views_before
+
+    _alembic(scratch_db, "downgrade", BEFORE_SVC_436)
+    engine = create_engine(scratch_db)
+    try:
+        insp = inspect(engine)
+        assert not insp.has_table("service_requests")
+        assert not insp.has_table("sp_request_bans")
+    finally:
+        engine.dispose()
+    assert _matviews(scratch_db) == views_before
+
+
+# SVC-437: pg_trgm + GIN trigram indexes on services. Pinned like the others.
+SVC_437 = "1bcf8b1ed482"
+BEFORE_SVC_437 = SVC_436
+SVC_437_INDEXES = {
+    "ix_services_name_trgm": "CREATE INDEX ix_services_name_trgm ON public.services "
+    "USING gin (name gin_trgm_ops)",
+    "ix_services_description_trgm": "CREATE INDEX ix_services_description_trgm ON "
+    "public.services USING gin (description gin_trgm_ops)",
+}
+
+
+def _trgm_state(url: URL) -> tuple[bool, dict[str, str]]:
+    """Whether pg_trgm is installed, and the services trigram indexes' definitions."""
+    engine = create_engine(url)
+    try:
+        with engine.connect() as conn:
+            installed = bool(
+                conn.scalar(text("SELECT count(*) FROM pg_extension WHERE extname = 'pg_trgm'"))
+            )
+            indexes = dict(
+                conn.execute(
+                    text(
+                        "SELECT indexname, indexdef FROM pg_indexes "
+                        "WHERE tablename = 'services' AND indexname LIKE '%_trgm'"
+                    )
+                ).all()
+            )
+    finally:
+        engine.dispose()
+    return installed, indexes
+
+
+def test_svc_437_adds_trgm_indexes_and_downgrade_keeps_extension(scratch_db):
+    """FAILURE CAUGHT: the migration drifting from the model (btree instead of gin,
+    gin_trgm_ops missing), a downgrade that leaves an index behind, a downgrade
+    that drops pg_trgm (correction 9: it stays), or a re-upgrade that fails
+    because the extension already exists."""
+    _alembic(scratch_db, "upgrade", BEFORE_SVC_437)
+    views_before = _matviews(scratch_db)
+    assert _trgm_state(scratch_db) == (False, {})
+
+    _alembic(scratch_db, "upgrade", SVC_437)
+    assert _trgm_state(scratch_db) == (True, SVC_437_INDEXES)
+    assert _matviews(scratch_db) == views_before
+
+    _alembic(scratch_db, "downgrade", BEFORE_SVC_437)
+    assert _trgm_state(scratch_db) == (True, {})
+
+    _alembic(scratch_db, "upgrade", SVC_437)
+    assert _trgm_state(scratch_db) == (True, SVC_437_INDEXES)
 
 
 # --- SVC-457 (G1): full-chain reversibility -----------------------------------

@@ -1,4 +1,5 @@
 """SVC-432: admin console analytics, the Overview and Supply dashboards.
+SVC-443 adds the service request metrics shown on the Supply page.
 
 Admin and ops only (support gets 403). Read-only dashboard reads, so nothing is
 audited, like the SVC-426 payout dashboard. Every number comes from the
@@ -9,7 +10,7 @@ beat); ``as_of`` says when. Definitions: ADMIN.md "Analytics".
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.analytics.schemas import OverviewResponse, SupplyResponse
+from app.analytics.schemas import OverviewResponse, ServiceRequestsResponse, SupplyResponse
 from app.analytics.service import AnalyticsService
 from app.dependencies import get_db, require_roles
 
@@ -30,3 +31,8 @@ async def analytics_overview(weeks: int = _weeks, db: AsyncSession = Depends(get
 @router.get("/supply", response_model=SupplyResponse)
 async def analytics_supply(weeks: int = _weeks, db: AsyncSession = Depends(get_db)):
     return await AnalyticsService(db).supply(weeks=weeks)
+
+
+@router.get("/service-requests", response_model=ServiceRequestsResponse)
+async def analytics_service_requests(weeks: int = _weeks, db: AsyncSession = Depends(get_db)):
+    return await AnalyticsService(db).service_requests(weeks=weeks)

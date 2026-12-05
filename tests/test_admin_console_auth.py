@@ -821,6 +821,16 @@ ROUTE_ROLES = {
         "/admin/catalog/services/{service_id}/variants/{variant_id}"
         "/commission-changes/{change_id}/cancel",
     ): ADMIN_OPS,
+    # admin_service_requests.py (SVC-440): the review queue, read-only, every role reads
+    ("GET", "/admin/service-requests"): ALL,
+    ("GET", "/admin/service-requests/count"): ALL,
+    ("GET", "/admin/service-requests/{request_id}"): ALL,
+    # SVC-442
+    ("GET", "/admin/service-requests/service-search"): ADMIN_OPS,
+    ("POST", "/admin/service-requests/{request_id}/reject"): ADMIN_OPS,
+    ("POST", "/admin/service-requests/{request_id}/reject-with-recommendation"): ADMIN_OPS,
+    ("POST", "/admin/service-requests/{request_id}/approve"): ADMIN_OPS,
+    ("POST", "/admin/service-requests/sps/{sp_user_id}/clear-ban"): ADMIN_OPS,  # SVC-508
     # admin_disputes.py (SVC-431): support writes too, its refunds capped
     ("GET", "/admin/disputes"): ALL,
     ("GET", "/admin/disputes/bookings/{booking_id}"): ALL,
@@ -830,6 +840,7 @@ ROUTE_ROLES = {
     # admin_analytics.py (SVC-432): dashboards, read-only, support hidden
     ("GET", "/admin/analytics/overview"): ADMIN_OPS,
     ("GET", "/admin/analytics/supply"): ADMIN_OPS,
+    ("GET", "/admin/analytics/service-requests"): ADMIN_OPS,  # SVC-443
     # admin_support.py (SVC-433): the support console, every role reads and writes
     ("GET", "/admin/support/lookup"): ALL,
     ("GET", "/admin/support/customers/{user_id}"): ALL,
@@ -868,6 +879,7 @@ def _concrete(path: str) -> str:
         "sp_user_id",
         "service_id",
         "category_id",
+        "request_id",
     ):
         out = out.replace("{" + name + "}", str(uuid.uuid4()))
     out = out.replace("{code}", f"NOPE{uuid.uuid4().hex[:8]}")

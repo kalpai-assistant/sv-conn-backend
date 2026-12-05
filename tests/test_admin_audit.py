@@ -26,7 +26,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 import structlog
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import create_engine, select, text
+from sqlalchemy import create_engine, func, select, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from starlette.requests import Request
@@ -52,7 +52,9 @@ from app.models.pricing_config import PricingConfig
 from app.models.professional import Professional
 from app.models.provider_profile import KYCStatus, ProviderProfile
 from app.models.service import Service
+from app.models.service_request import ServiceRequest
 from app.models.service_variant import ServiceVariant
+from app.models.sp_request_ban import SpRequestBan
 from app.models.user import AdminRole, User
 from app.services.admin_audit import (
     AUDIT_FIELDS,
@@ -71,6 +73,8 @@ from tests.test_admin_coupons import _coupon as _seed_coupon
 from tests.test_admin_force_cancel import _seed_booking
 from tests.test_admin_pricing import category as _pricing_category
 from tests.test_admin_pricing import seed_config
+from tests.test_admin_service_requests import _request as _seed_service_request
+from tests.test_admin_service_requests import _sp as _request_sp
 from tests.test_two_level_dispatch import _team_pro, _team_sp
 
 V1 = "/api/v1"
@@ -105,6 +109,8 @@ RECORD_MODELS = {
     "dispute": BookingDispute,
     "service_variant": ServiceVariant,
     "commission_change": CommissionChange,
+    "service_request": ServiceRequest,
+    "sp_request_ban": SpRequestBan,
 }
 
 
@@ -178,6 +184,9 @@ class Case:
     # For a create whose response isn't the created row (a variant create
     # returns its service): picks the target id out of the response body.
     target_from: Callable[[dict], str] | None = None
+    # Other actions the same request writes, each with its own case (approve
+    # also writes service.create). Every other route writes exactly one row.
+    also_writes: tuple[str, ...] = ()
 
 
 async def _deactivate(db) -> Case:
@@ -924,6 +933,98 @@ async def _support_reassign_pro(db) -> Case:
     )
 
 
+async def _pending_service_request(db):
+    sp = await _request_sp(db)
+    category = Category(
+        name=f"Cat442 {uuid.uuid4().hex[:8]}", slug=f"cat442-{uuid.uuid4().hex[:8]}"
+    )
+    db.add(category)
+    await db.flush()
+    return sp, category, await _seed_service_request(db, sp, category)
+
+
+async def _sp_request_ban_clear(db) -> Case:
+    sp = await _request_sp(db)
+    now = await db.scalar(select(func.now()))
+    ban = SpRequestBan(
+        sp_id=sp.id, banned_until=now + timedelta(days=30), reason="Spam detection: 5 of 5"
+    )
+    db.add(ban)
+    await db.flush()
+    return Case(
+        url=f"{A}/service-requests/sps/{sp.id}/clear-ban",
+        action="sp_request_ban.clear",
+        target_type="sp_request_ban",
+        target_id=ban.id,
+        # Carried so the row is the SP's, even though GET /admin/actions (the SP
+        # page's history) lists only the team actions (SVC-423): admin-only audit log.
+        sp_user_id=sp.id,
+        before={"cleared_at": None, "cleared_by": None, "reason": "Spam detection: 5 of 5"},
+        after={"reason": "Spam detection: 5 of 5"},
+        details={},
+    )
+
+
+async def _service_request_reject(db) -> Case:
+    sp, _, request = await _pending_service_request(db)
+    return Case(
+        url=f"{A}/service-requests/{request.id}/reject",
+        body={"reason": "We already list this"},
+        action="service_request.reject",
+        target_type="service_request",
+        target_id=request.id,
+        sp_user_id=sp.id,
+        reason="We already list this",
+        before={"status": "PENDING", "rejection_reason": None},
+        after={"status": "REJECTED_WITH_REASON", "rejection_reason": "We already list this"},
+        details={},
+    )
+
+
+async def _service_request_approve(db) -> Case:
+    sp, category, request = await _pending_service_request(db)
+    return Case(
+        url=f"{A}/service-requests/{request.id}/approve",
+        body={
+            "name": f"Window cleaning {uuid.uuid4().hex[:8]}",
+            "category_id": str(category.id),
+            "price_unit": "PER_VISIT",
+            "base_price": 299,
+            "duration_minutes": 60,
+            "commission_pct": 30,
+        },
+        action="service_request.approve",
+        target_type="service_request",
+        target_id=request.id,
+        sp_user_id=sp.id,
+        before={"status": "PENDING", "created_service_id": None},
+        after={"status": "APPROVED"},
+        details={"commission_pct": 30.0, "sp_added": True, "sp_kyc_status": "pending"},
+        also_writes=("service.create",),
+    )
+
+
+async def _service_request_recommend(db) -> Case:
+    sp, category, request = await _pending_service_request(db)
+    service = Service(category_id=category.id, name="Window cleaning", base_price=Decimal("499"))
+    db.add(service)
+    await db.flush()
+    return Case(
+        url=f"{A}/service-requests/{request.id}/reject-with-recommendation",
+        body={"recommended_service_id": str(service.id)},
+        action="service_request.reject_recommend",
+        target_type="service_request",
+        target_id=request.id,
+        sp_user_id=sp.id,
+        before={"status": "PENDING", "recommended_service_id": None},
+        after={
+            "status": "REJECTED_WITH_RECOMMENDATION",
+            "recommended_service_id": str(service.id),
+        },
+        details={},
+    )
+
+
 AUDITED_WRITE_ROUTES = {
     ("PATCH", "/admin/users/{user_id}/deactivate"): _deactivate,
     ("POST", "/admin/pros/{professional_id}/force-remove"): _force_remove,
@@ -983,6 +1084,13 @@ AUDITED_WRITE_ROUTES = {
     ("POST", "/admin/bookings/{booking_id}/contacted"): _support_contacted,
     ("POST", "/admin/bookings/{booking_id}/retry-dispatch"): _support_retry_dispatch,
     ("POST", "/admin/bookings/{booking_id}/reassign-pro"): _support_reassign_pro,
+    ("POST", "/admin/service-requests/{request_id}/reject"): _service_request_reject,
+    (
+        "POST",
+        "/admin/service-requests/{request_id}/reject-with-recommendation",
+    ): _service_request_recommend,
+    ("POST", "/admin/service-requests/{request_id}/approve"): _service_request_approve,
+    ("POST", "/admin/service-requests/sps/{sp_user_id}/clear-ban"): _sp_request_ban_clear,
 }
 
 
@@ -998,7 +1106,7 @@ def test_every_admin_write_route_has_an_audit_case():
             if is_admin or path.startswith("/services"):
                 found.add((method, path))
     assert found == set(AUDITED_WRITE_ROUTES)
-    assert len(found) == 42
+    assert len(found) == 46
 
 
 @pytest.fixture
@@ -1033,6 +1141,10 @@ def no_broker():
             "app.tasks.notification_tasks.send_kyc_rejected_notification.delay",
             return_value=fake_task,
         ),
+        patch(
+            "app.tasks.analytics_tasks.refresh_analytics_views.delay",
+            return_value=fake_task,
+        ),
     ):
         yield payout
 
@@ -1049,7 +1161,9 @@ async def test_write_route_writes_exactly_one_correct_row(
     r = await client.request(method, case.url, headers=_headers(admin), **kwargs)
     assert r.status_code == case.status, r.text
 
-    [row] = await _rows(db_session, admin_user_id=admin.id)
+    rows = await _rows(db_session, admin_user_id=admin.id)
+    assert sorted(r.action for r in rows if r.action != case.action) == sorted(case.also_writes)
+    [row] = [r for r in rows if r.action == case.action]
     if case.target_from is not None:
         target_id = case.target_from(r.json())
     else:

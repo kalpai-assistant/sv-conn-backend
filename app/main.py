@@ -25,11 +25,13 @@ from app.routers import (
     admin_coupons,
     admin_disputes,
     admin_pricing,
+    admin_service_requests,
     admin_support,
     admin_team,
     analytics,
     auth,
     bookings,
+    catalog,
     coupons,
     downloads,
     health,
@@ -157,6 +159,7 @@ def create_app() -> FastAPI:
     app.include_router(users.router, prefix=prefix)
     app.include_router(providers.router, prefix=prefix)
     app.include_router(services.router, prefix=prefix)
+    app.include_router(catalog.router, prefix=prefix)
     app.include_router(bookings.router, prefix=prefix)
     app.include_router(pros.router, prefix=prefix)
     app.include_router(payments.router, prefix=prefix)
@@ -171,6 +174,7 @@ def create_app() -> FastAPI:
     app.include_router(admin_pricing.router, prefix=prefix)
     app.include_router(admin_coupons.router, prefix=prefix)
     app.include_router(admin_catalog.router, prefix=prefix)
+    app.include_router(admin_service_requests.router, prefix=prefix)
     app.include_router(admin_disputes.router, prefix=prefix)
     app.include_router(admin_analytics.router, prefix=prefix)
     app.include_router(admin_support.router, prefix=prefix)

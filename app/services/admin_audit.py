@@ -144,6 +144,22 @@ AUDIT_FIELDS: dict[str, tuple[str, ...]] = {
         "razorpay_refund_id",
         "refund_status",
     ),
+    # SVC-442, SVC-441. The SP's proposal itself isn't audited: it doesn't change.
+    "service_request": (
+        "status",
+        "rejection_reason",
+        "recommended_service_id",
+        "created_service_id",
+        "resolved_by",
+        "resolved_at",
+    ),
+    # SVC-508: an admin's clear. The reason is the spam check's own text.
+    "sp_request_ban": (
+        "banned_until",
+        "reason",
+        "cleared_at",
+        "cleared_by",
+    ),
 }
 
 # Never in an audit row, whatever a caller passes. So is every ``*_encrypted``

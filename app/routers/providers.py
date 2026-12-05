@@ -10,6 +10,7 @@ from app.database import get_db
 from app.dependencies import get_current_user, get_redis, require_role
 from app.exceptions import AppException
 from app.models.user import User
+from app.routers.catalog import get_similarity_detector
 from app.schemas.booking import BookingOfferResponse
 from app.schemas.earnings_range import EarningsRangeResponse
 from app.schemas.market_insights import MarketInsightsResponse
@@ -28,6 +29,14 @@ from app.schemas.provider import (
     ProviderServiceSubscriptionResponse,
     ProviderStatusUpdate,
 )
+from app.schemas.service_request import (
+    ServiceRequestAdoptResponse,
+    ServiceRequestSeenResponse,
+    ServiceRequestSubmit,
+    ServiceRequestSummary,
+    SpServiceRequestListItem,
+    SpServiceRequestResponse,
+)
 from app.schemas.sp_pricing import SpPriceUpdate, SpPricingResponse, SpVariantPricingUpdateResponse
 from app.schemas.team import (
     AcceptInviteRequest,
@@ -39,10 +48,12 @@ from app.schemas.team import (
     TeamInviteResponse,
 )
 from app.services.booking_service import BookingService
+from app.services.catalog_similarity import CatalogSimilarityDetector
 from app.services.earnings_range_service import EarningsRangeService
 from app.services.market_insights_service import MarketInsightsService
 from app.services.payout_service import PayoutService
 from app.services.provider_service import ProviderService
+from app.services.service_request_service import ServiceRequestService
 from app.services.sp_pricing_service import SpPricingService
 from app.services.team_service import TeamService
 from app.utils.rate_limiter import rate_limit
@@ -398,6 +409,112 @@ async def unsubscribe_from_service(
     db: AsyncSession = Depends(get_db),
 ):
     await ProviderService(db).unsubscribe_from_service(current_user.id, service_id)
+
+
+# ---------------------------------------------------------------------------
+# Service requests: an SP proposes a new catalog service (SVC-438)
+# ---------------------------------------------------------------------------
+
+# 20 / SP / hour. The quota caps inserts at 5 pending, but a 409 round trip
+# (one trigram scan) isn't capped by it. This 429 carries no ``code``; the
+# quota's 429 says REQUEST_QUOTA_EXCEEDED.
+service_request_submit_rate_limit = rate_limit(
+    "service_request_submit", max_requests=20, window_seconds=3600
+)
+
+
+@router.post(
+    "/me/service-requests",
+    status_code=status.HTTP_201_CREATED,
+    response_model=SpServiceRequestResponse,
+    # Role check first, so a non-SP is refused before the limit counts the call.
+    dependencies=[
+        Depends(require_role("provider")),
+        Depends(service_request_submit_rate_limit),
+    ],
+)
+async def submit_service_request(
+    body: ServiceRequestSubmit,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    detector: CatalogSimilarityDetector = Depends(get_similarity_detector),
+):
+    """Propose a new service. 423 ``SP_REQUEST_BANNED`` (``details.banned_until``),
+    429 ``REQUEST_QUOTA_EXCEEDED``, 422 ``SERVICE_REQUEST_INVALID``
+    (``details.field``), 409 ``SERVICE_REQUEST_LIKELY_DUPLICATE`` (``details.hits``;
+    resend with ``confirmed_unique: true`` to skip only that check)."""
+    request = await ServiceRequestService(db).submit(current_user.id, body, detector)
+    # Commit before answering, so a 201 means the row exists. This also ends
+    # the SP row lock that can_sp_submit_request took.
+    await db.commit()
+    return request
+
+
+@router.get("/me/service-requests/summary", response_model=ServiceRequestSummary)
+async def service_request_summary(
+    current_user: User = Depends(require_role("provider")),
+    db: AsyncSession = Depends(get_db),
+):
+    """Pending count, the limit and an active ban's end, for the form's states."""
+    return await ServiceRequestService(db).pending_summary(current_user.id)
+
+
+# SVC-439: the SP app's request tracker. The literal paths are declared before
+# /{request_id}/..., and "summary" is above.
+
+
+@router.get("/me/service-requests", response_model=list[SpServiceRequestListItem])
+async def list_my_service_requests(
+    current_user: User = Depends(require_role("provider")),
+    db: AsyncSession = Depends(get_db),
+):
+    """The SP's requests, newest first, with the created / recommended service's
+    name and whether it is still active, the SP's seen / dismissed / adopted
+    marks and ``archived`` (adopted, or dismissed over 7 days ago)."""
+    return await ServiceRequestService(db).list_for_sp(current_user.id)
+
+
+@router.post("/me/service-requests/seen", response_model=ServiceRequestSeenResponse)
+async def mark_my_service_requests_seen(
+    current_user: User = Depends(require_role("provider")),
+    db: AsyncSession = Depends(get_db),
+):
+    """Mark every resolved request as seen (the tracker opened). Idempotent."""
+    unseen = await ServiceRequestService(db).mark_seen(current_user.id)
+    await db.commit()
+    return ServiceRequestSeenResponse(unseen_resolved_count=unseen)
+
+
+@router.post("/me/service-requests/{request_id}/dismiss", response_model=SpServiceRequestListItem)
+async def dismiss_my_service_request(
+    request_id: UUID,
+    current_user: User = Depends(require_role("provider")),
+    db: AsyncSession = Depends(get_db),
+):
+    """Dismiss a resolved request; it moves to Archived 7 days later. A repeat
+    keeps the first time. 404 ``SERVICE_REQUEST_NOT_FOUND``, 409
+    ``SERVICE_REQUEST_NOT_RESOLVED``."""
+    item = await ServiceRequestService(db).dismiss(current_user.id, request_id)
+    await db.commit()
+    return item
+
+
+@router.post(
+    "/me/service-requests/{request_id}/adopt-recommendation",
+    response_model=ServiceRequestAdoptResponse,
+)
+async def adopt_service_request_recommendation(
+    request_id: UUID,
+    current_user: User = Depends(require_role("provider")),
+    db: AsyncSession = Depends(get_db),
+):
+    """Add the admin's suggested service to the SP's services (KYC not needed),
+    with no price. The request's status is unchanged. 404
+    ``SERVICE_REQUEST_NOT_FOUND``, 409 ``SERVICE_REQUEST_NOT_RECOMMENDATION`` /
+    ``SERVICE_REQUEST_ALREADY_ADOPTED``, 422 ``RECOMMENDED_SERVICE_INACTIVE``."""
+    service_id = await ServiceRequestService(db).adopt_recommendation(current_user.id, request_id)
+    await db.commit()
+    return ServiceRequestAdoptResponse(service_id=service_id)
 
 
 # ---------------------------------------------------------------------------

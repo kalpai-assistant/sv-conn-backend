@@ -17,7 +17,12 @@ CLIENT_EVENTS = (
 )
 # Written by our own code, in the transaction of the change they describe. The
 # ingest endpoint refuses these names.
-SERVER_EVENTS = ("sp.price_set", "booking.marketplace_created")
+SERVER_EVENTS = (
+    "sp.price_set",
+    "booking.marketplace_created",
+    # SVC-443: an SP filed a service request; feeds the similarity hit rate.
+    "service_request.submitted",
+)
 
 
 class MarketplaceEvent(Base):
