@@ -4,6 +4,7 @@ Boto3 client is created lazily; S3_ENDPOINT_URL enables MinIO for local dev.
 """
 
 import boto3
+from botocore.exceptions import ClientError
 
 from app.config import get_settings
 
@@ -44,6 +45,15 @@ def upload_file(file_obj, key: str, content_type: str = "application/octet-strea
         key,
         ExtraArgs={"ContentType": content_type},
     )
+    return public_url(key)
+
+
+def public_url(key: str) -> str:
+    """The URL an object is served at. ``key_from_url`` reverses it.
+
+    Readable without auth only under a prefix the bucket policy makes public
+    (``provider-photos/``, ``catalog-media/``).
+    """
     if settings.S3_ENDPOINT_URL:
         return f"{settings.S3_ENDPOINT_URL}/{settings.S3_BUCKET_NAME}/{key}"
     return f"https://{settings.S3_BUCKET_NAME}.s3.amazonaws.com/{key}"
@@ -125,3 +135,36 @@ def get_presigned_url(key: str, expires_in: int = 3600) -> str:
         Params={"Bucket": settings.S3_BUCKET_NAME, "Key": key},
         ExpiresIn=expires_in,
     )
+
+
+def generate_presigned_put(key: str, content_type: str, expires_in: int = 900) -> str:
+    """A presigned PUT URL for uploading ``key`` straight from a browser (SVC-542).
+
+    ``ContentType`` is signed, so the upload must send that exact
+    ``Content-Type`` header. The size can't be capped this way: the caller
+    checks the stored object (``object_head``) before trusting it.
+    """
+    return _get_client().generate_presigned_url(
+        ClientMethod="put_object",
+        Params={"Bucket": settings.S3_BUCKET_NAME, "Key": key, "ContentType": content_type},
+        ExpiresIn=expires_in,
+    )
+
+
+# What S3 answers for a key that isn't there. Without s3:ListBucket (the App
+# Runner role has none) a missing key is a 403, not a 404.
+_NOT_THERE = frozenset({"403", "404", "NoSuchKey", "NotFound", "Forbidden", "AccessDenied"})
+
+
+def object_head(key: str) -> dict | None:
+    """``head_object`` for ``key``, or None when it isn't there (SVC-542).
+
+    403 and 404 both mean "not there": see ``_NOT_THERE``. Any other error is
+    raised.
+    """
+    try:
+        return _get_client().head_object(Bucket=settings.S3_BUCKET_NAME, Key=key)
+    except ClientError as exc:
+        if str(exc.response.get("Error", {}).get("Code")) in _NOT_THERE:
+            return None
+        raise
