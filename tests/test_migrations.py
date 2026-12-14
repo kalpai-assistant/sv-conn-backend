@@ -3175,3 +3175,135 @@ def _app_tables(url: URL) -> list[str]:
     """App-owned tables (not alembic_version, not PostGIS extension tables)."""
     system = {"alembic_version", "spatial_ref_sys"}
     return [t for t in _list_tables(url) if t not in system]
+
+
+# --- SVC-542: catalog_media, copied from the old services media columns ---------
+
+SVC_542 = "a2f1a8353862"
+BEFORE_SVC_542 = "7a439c2e5d10"
+SVC_542_BUCKET = "test-bucket"
+
+
+def _seed_before_svc_542(url: URL) -> dict[str, uuid.UUID]:
+    """Services with every mix of the three old URL columns."""
+    s3 = f"https://{SVC_542_BUCKET}.s3.amazonaws.com/services"
+    rows = {
+        # All three; the video is on another host, so its key is the URL.
+        "all": (f"{s3}/hero.jpg", f"{s3}/banner.jpg", "https://cdn.example/v.mp4"),
+        "banner_only": (None, f"{s3}/b2.jpg", None),
+        # Another bucket's URL is not ours either.
+        "other_bucket": ("https://other.s3.amazonaws.com/h.jpg", None, None),
+        "none": (None, None, None),
+    }
+    ids = {name: uuid.uuid4() for name in rows}
+    category_id = uuid.uuid4()
+    engine = create_engine(url)
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO categories (id, name, slug, is_active, sort_order) "
+                    "VALUES (:id, 'SVC-542 cat', 'svc-542-cat', true, 1)"
+                ),
+                {"id": category_id},
+            )
+            for name, (hero, banner, video) in rows.items():
+                conn.execute(
+                    text(
+                        "INSERT INTO services (id, category_id, name, base_price, "
+                        "duration_minutes, is_active, hero_image_url, banner_image_url, "
+                        "banner_video_url) VALUES (:id, :cat, :name, 499, 60, true, :hero, "
+                        ":banner, :video)"
+                    ),
+                    {
+                        "id": ids[name],
+                        "cat": category_id,
+                        "name": f"SVC-542 {name}",
+                        "hero": hero,
+                        "banner": banner,
+                        "video": video,
+                    },
+                )
+    finally:
+        engine.dispose()
+    return ids
+
+
+def _column_comments(url: URL) -> dict:
+    return {
+        r["column_name"]: r["comment"]
+        for r in _query(
+            url,
+            "SELECT column_name, col_description('services'::regclass, ordinal_position) "
+            "AS comment FROM information_schema.columns WHERE table_name = 'services' AND "
+            "column_name IN ('hero_image_url', 'banner_image_url', 'banner_video_url')",
+        )
+    }
+
+
+def test_svc_542_copies_the_old_media_columns_and_downgrade_drops_the_table(
+    scratch_db, monkeypatch
+):
+    """FAILURE CAUGHT: the copy mapping the wrong column to a sort or kind, a
+    URL that isn't ours dropped instead of kept as its own key, rows for a
+    service with no media, the old columns changed, or a downgrade that leaves
+    the table or the comments behind."""
+    # key_from_url reads the bucket from settings in the alembic subprocess.
+    monkeypatch.setenv("S3_BUCKET_NAME", SVC_542_BUCKET)
+    monkeypatch.setenv("S3_ENDPOINT_URL", "")
+    _alembic(scratch_db, "upgrade", BEFORE_SVC_542)
+    ids = _seed_before_svc_542(scratch_db)
+    services_before = _shape(scratch_db, "services")
+    old_values = _query(
+        scratch_db,
+        "SELECT id, hero_image_url, banner_image_url, banner_video_url FROM services ORDER BY id",
+    )
+
+    _alembic(scratch_db, "upgrade", SVC_542)
+    rows = _query(
+        scratch_db,
+        "SELECT service_id, category_id, kind, url, s3_key, sort_order, is_active "
+        "FROM catalog_media ORDER BY service_id, sort_order",
+    )
+    s3 = f"https://{SVC_542_BUCKET}.s3.amazonaws.com/services"
+    got = {(r["service_id"], r["sort_order"]): (r["kind"], r["url"], r["s3_key"]) for r in rows}
+    assert got == {
+        (ids["all"], 0): ("image", f"{s3}/hero.jpg", "services/hero.jpg"),
+        (ids["all"], 1): ("image", f"{s3}/banner.jpg", "services/banner.jpg"),
+        (ids["all"], 2): ("video", "https://cdn.example/v.mp4", "https://cdn.example/v.mp4"),
+        (ids["banner_only"], 1): ("image", f"{s3}/b2.jpg", "services/b2.jpg"),
+        (ids["other_bucket"], 0): (
+            "image",
+            "https://other.s3.amazonaws.com/h.jpg",
+            "https://other.s3.amazonaws.com/h.jpg",
+        ),
+    }
+    assert all(r["category_id"] is None and r["is_active"] for r in rows)
+    # The old columns keep their values and gain the comment.
+    assert (
+        _query(
+            scratch_db,
+            "SELECT id, hero_image_url, banner_image_url, banner_video_url FROM services "
+            "ORDER BY id",
+        )
+        == old_values
+    )
+    assert set(_column_comments(scratch_db).values()) == {"deprecated by catalog_media"}
+    _refused_by(
+        scratch_db,
+        f"INSERT INTO catalog_media (id, service_id, category_id, kind, url, s3_key) VALUES "
+        f"(gen_random_uuid(), '{ids['none']}', (SELECT category_id FROM services WHERE id = "
+        f"'{ids['none']}'), 'image', 'u', 'k')",
+        "ck_catalog_media_one_owner",
+    )
+    _refused_by(
+        scratch_db,
+        f"INSERT INTO catalog_media (id, service_id, kind, url, s3_key) VALUES "
+        f"(gen_random_uuid(), '{ids['none']}', 'gif', 'u', 'k')",
+        "ck_catalog_media_kind",
+    )
+
+    _alembic(scratch_db, "downgrade", BEFORE_SVC_542)
+    assert not _query(scratch_db, "SELECT 1 FROM pg_class WHERE relname = 'catalog_media'")
+    assert _shape(scratch_db, "services") == services_before
+    assert set(_column_comments(scratch_db).values()) == {None}
