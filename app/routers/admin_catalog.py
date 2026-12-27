@@ -8,6 +8,8 @@ deleted, a slug never changes, and only deactivate / activate switch a row.
 SVC-481 adds the variant editor (``variant.create`` / ``update`` / ``deactivate``
 / ``activate``): rules in ``app/services/admin_variant_service.py``. SVC-486 adds
 scheduled commission changes (``commission_change.schedule`` / ``cancel``).
+SVC-542 adds photos and videos (``media.upload_url`` / ``create`` / ``update`` /
+``reorder`` / ``delete``): rules in ``app/services/catalog_media_service.py``.
 
 The old ``POST/PATCH/DELETE /services`` stay as they were, except that neither
 PATCH can change the price of a service with 2+ variants (SVC-481).
@@ -35,9 +37,18 @@ from app.schemas.admin_catalog import (
     AdminVariantPriceImpact,
     AdminVariantUpdate,
 )
+from app.schemas.catalog_media import (
+    AdminCatalogMediaRow,
+    MediaCreate,
+    MediaOrder,
+    MediaUpdate,
+    MediaUploadUrl,
+    MediaUploadUrlRequest,
+)
 from app.services.admin_audit import audit_actor
 from app.services.admin_catalog_service import AdminCatalogService
 from app.services.admin_variant_service import AdminVariantService
+from app.services.catalog_media_service import CatalogMediaService
 
 router = APIRouter(prefix="/admin/catalog", tags=["Admin"])
 
@@ -326,3 +337,77 @@ async def variant_price_impact(
     """For the confirm dialog: how many SPs price this variant, and how many sit
     outside the recommended range now and at ``base_price``. Read-only."""
     return await AdminVariantService(db).price_impact(service_id, variant_id, base_price)
+
+
+# -- media (SVC-542) --------------------------------------------------------------
+
+
+@router.post("/media/upload-url", response_model=MediaUploadUrl)
+async def media_upload_url(
+    body: MediaUploadUrlRequest,
+    request: Request,
+    admin: User = Depends(require_roles("admin", "ops")),
+    db: AsyncSession = Depends(get_db),
+):
+    """A presigned S3 PUT for one new photo or video, valid 15 minutes. PUT the
+    file with exactly ``content_type`` as its ``Content-Type``, then register
+    ``s3_key``. image: jpeg / png / webp up to 5 MB; video: mp4 up to 60 MB;
+    else 422 ``MEDIA_TYPE_NOT_ALLOWED`` / ``MEDIA_TOO_LARGE``. 422
+    ``MEDIA_LIMIT_REACHED`` at 20 active items. Audited as ``media.upload_url``."""
+    return await CatalogMediaService(db).upload_url(audit_actor(request, admin), body)
+
+
+@router.post("/media", response_model=AdminCatalogMediaRow, status_code=status.HTTP_201_CREATED)
+async def media_register(
+    body: MediaCreate,
+    request: Request,
+    admin: User = Depends(require_roles("admin", "ops")),
+    db: AsyncSession = Depends(get_db),
+):
+    """Register an uploaded file, last in the order. The key (and poster) must be
+    in this owner's folder (422 ``MEDIA_KEY_INVALID``) and uploaded (422
+    ``MEDIA_NOT_UPLOADED``); the stored file is checked against the same type,
+    size and 20-item rules, and a refused file is deleted. 409
+    ``MEDIA_ALREADY_REGISTERED`` for a key in use. ``poster_s3_key`` and
+    ``duration_seconds`` are for videos only (422 ``CATALOG_INVALID``)."""
+    return await CatalogMediaService(db).register(audit_actor(request, admin), body)
+
+
+# Declared before /media/{media_id}, so "order" is never read as a media id.
+@router.put("/media/order", response_model=list[AdminCatalogMediaRow])
+async def media_reorder(
+    body: MediaOrder,
+    request: Request,
+    admin: User = Depends(require_roles("admin", "ops")),
+    db: AsyncSession = Depends(get_db),
+):
+    """Set the order: ``ids`` is every item of the owner, active or not, each
+    once (else 422 ``MEDIA_ORDER_MISMATCH``). Returns them in the new order. The
+    same order is a 200 with no audit row."""
+    return await CatalogMediaService(db).reorder(audit_actor(request, admin), body)
+
+
+@router.patch("/media/{media_id}", response_model=AdminCatalogMediaRow)
+async def media_update(
+    media_id: uuid.UUID,
+    body: MediaUpdate,
+    request: Request,
+    admin: User = Depends(require_roles("admin", "ops")),
+    db: AsyncSession = Depends(get_db),
+):
+    """Change ``alt_text`` or switch an item off / on. Switching on is refused
+    with 422 ``MEDIA_LIMIT_REACHED`` at 20 active items. A save that changes
+    nothing is a 200 with no audit row. 404 ``MEDIA_NOT_FOUND``."""
+    return await CatalogMediaService(db).update(audit_actor(request, admin), media_id, body)
+
+
+@router.delete("/media/{media_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def media_delete(
+    media_id: uuid.UUID,
+    request: Request,
+    admin: User = Depends(require_roles("admin", "ops")),
+    db: AsyncSession = Depends(get_db),
+):
+    """Delete the item, then its files from S3 (only files uploaded here; a
+    failed S3 delete is logged and still a 204). 404 ``MEDIA_NOT_FOUND``."""
+    await CatalogMediaService(db).delete(audit_actor(request, admin), media_id)

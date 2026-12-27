@@ -133,6 +133,22 @@ AUDIT_FIELDS: dict[str, tuple[str, ...]] = {
         "effective_from",
         "status",
     ),
+    # SVC-542: a create or delete records all of these, an update only the ones
+    # it changed.
+    "catalog_media": (
+        "service_id",
+        "category_id",
+        "kind",
+        "url",
+        "s3_key",
+        "poster_s3_key",
+        "alt_text",
+        "width",
+        "height",
+        "duration_seconds",
+        "sort_order",
+        "is_active",
+    ),
     # SVC-431. Never the description or notes: free text about a customer.
     "dispute": (
         "booking_id",

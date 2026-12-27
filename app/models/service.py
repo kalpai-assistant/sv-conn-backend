@@ -77,8 +77,14 @@ class Service(Base):
     # SVC-293: full URLs to the service's banner media in S3. Both nullable —
     # the frontend falls through to sub-category / L1 / colour block when
     # they are, so a service without curated media renders intentionally.
-    banner_image_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
-    banner_video_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    # SVC-542: deprecated by catalog_media. Still returned for older app
+    # versions; nothing writes them any more.
+    banner_image_url: Mapped[str | None] = mapped_column(
+        String(512), nullable=True, comment="deprecated by catalog_media"
+    )
+    banner_video_url: Mapped[str | None] = mapped_column(
+        String(512), nullable=True, comment="deprecated by catalog_media"
+    )
     # SVC-340: what the Pro does (ordered) and what the service doesn't cover,
     # shown on the service detail page. NULL means "no data" and the frontend
     # hides the section. Edited by SQL only — there is no admin UI.
@@ -88,7 +94,10 @@ class Service(Base):
     exclusions: Mapped[list[str] | None] = mapped_column(JSONB, nullable=True)
     # SVC-400: catalogue content for the SVC-392 detail page. All NULL until the
     # content lands; the frontend hides each section (or falls back) on NULL.
-    hero_image_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    # SVC-542: deprecated by catalog_media, like the banner columns above.
+    hero_image_url: Mapped[str | None] = mapped_column(
+        String(512), nullable=True, comment="deprecated by catalog_media"
+    )
     included_items: Mapped[list[str] | None] = mapped_column(JSONB, nullable=True)
     # [{question, answer}]
     faqs: Mapped[list[dict] | None] = mapped_column(JSONB, nullable=True)

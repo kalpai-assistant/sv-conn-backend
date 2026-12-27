@@ -16,6 +16,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, StrictBool
 
 from app.models.price_unit import PriceUnit
+from app.schemas.catalog_media import AdminCatalogMediaRow
 
 # -- reads --------------------------------------------------------------------
 
@@ -81,6 +82,8 @@ class AdminCategoryDetail(BaseModel):
     active_subcategory_count: int
     service_count: int
     active_service_count: int
+    # SVC-542: every photo and video, active or not, in sort_order.
+    media: list[AdminCatalogMediaRow]
 
 
 class AdminPendingCommissionChange(BaseModel):
@@ -126,6 +129,8 @@ class AdminServiceDetail(AdminCatalogServiceRow):
     # SVC-481: 2+ variant rows (any state). base_price then follows the cheapest
     # active variant and can't be set directly.
     priced_per_variant: bool
+    # SVC-542: every photo and video, active or not, in sort_order.
+    media: list[AdminCatalogMediaRow]
 
 
 # -- writes -------------------------------------------------------------------

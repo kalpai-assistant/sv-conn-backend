@@ -20,6 +20,7 @@ from app.models.service_relationship import RelationshipType, ServiceRelationshi
 from app.models.service_variant import ServiceVariant
 from app.models.user import User
 from app.schemas.service import (
+    CategoryResponse,
     RelatedServiceEntry,
     RelatedServicesBucket,
     ReviewSnippet,
@@ -27,6 +28,7 @@ from app.schemas.service import (
     ServiceResponse,
     ServiceVariantResponse,
 )
+from app.services.catalog_media_service import media_for
 from app.services.standard_variant import (
     refuse_price_on_multi_variant,
     standard_variant,
@@ -162,11 +164,17 @@ class CatalogService:
     # Categories
     # ------------------------------------------------------------------
 
-    async def list_categories(self) -> list[Category]:
+    async def list_categories(self) -> list[CategoryResponse]:
         result = await self.db.execute(
             select(Category).where(Category.is_active.is_(True)).order_by(Category.sort_order)
         )
-        return list(result.scalars().all())
+        categories = list(result.scalars().all())
+        # SVC-542: each category's cover, in one query for the whole list.
+        covers = await media_for(self.db, "category", [c.id for c in categories], cover_only=True)
+        return [
+            CategoryResponse.model_validate(c).model_copy(update={"media": covers.get(c.id, [])})
+            for c in categories
+        ]
 
     # ------------------------------------------------------------------
     # Services
@@ -197,12 +205,15 @@ class CatalogService:
         if category_id:
             stmt = stmt.where(Service.category_id == category_id)
         rows = (await self.db.execute(stmt)).all()
+        # SVC-542: each service's cover, in one query for the whole list.
+        covers = await media_for(self.db, "service", [row[0].id for row in rows], cover_only=True)
         return [
             ServiceResponse.model_validate(service).model_copy(
                 update={
                     "latest_review_snippet": _snippet(
                         service.qualifying_review_count, comment, created_at, name, deleted_at
-                    )
+                    ),
+                    "media": covers.get(service.id, []),
                 }
             )
             for service, comment, created_at, name, deleted_at in rows
@@ -327,6 +338,7 @@ class CatalogService:
         related = await self._load_related(service_id)
         rating_average, rating_count = await self._load_rating(service_id)
         bookings_this_week = await self._count_bookings_this_week(service_id)
+        media = await media_for(self.db, "service", [service_id], cover_only=False)
         return ServiceDetailResponse(
             id=service.id,
             category_id=service.category_id,
@@ -341,6 +353,7 @@ class CatalogService:
             related=related,
             banner_image_url=service.banner_image_url,
             banner_video_url=service.banner_video_url,
+            media=media.get(service_id, []),
             steps=service.steps,
             exclusions=service.exclusions,
             hero_image_url=service.hero_image_url,

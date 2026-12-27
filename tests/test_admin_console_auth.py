@@ -821,6 +821,12 @@ ROUTE_ROLES = {
         "/admin/catalog/services/{service_id}/variants/{variant_id}"
         "/commission-changes/{change_id}/cancel",
     ): ADMIN_OPS,
+    # SVC-542: catalogue photos and videos
+    ("POST", "/admin/catalog/media/upload-url"): ADMIN_OPS,
+    ("POST", "/admin/catalog/media"): ADMIN_OPS,
+    ("PUT", "/admin/catalog/media/order"): ADMIN_OPS,
+    ("PATCH", "/admin/catalog/media/{media_id}"): ADMIN_OPS,
+    ("DELETE", "/admin/catalog/media/{media_id}"): ADMIN_OPS,
     # admin_service_requests.py (SVC-440): the review queue, read-only, every role reads
     ("GET", "/admin/service-requests"): ALL,
     ("GET", "/admin/service-requests/count"): ALL,

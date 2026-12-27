@@ -179,6 +179,8 @@ async def test_public_categories_shape_is_unchanged(client, db_session):
         "description",
         "sort_order",
         "parent_id",
+        # SVC-542 adds the cover image list.
+        "media",
     }
 
 

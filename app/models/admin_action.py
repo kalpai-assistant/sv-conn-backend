@@ -55,6 +55,11 @@ ADMIN_ACTIONS = (
     "service_request.reject_recommend",
     "service_request.approve",
     "sp_request_ban.clear",
+    "media.upload_url",
+    "media.create",
+    "media.update",
+    "media.reorder",
+    "media.delete",
 )
 ADMIN_ACTION_TARGET_TYPES = (
     "user",
@@ -71,6 +76,7 @@ ADMIN_ACTION_TARGET_TYPES = (
     "commission_change",
     "service_request",
     "sp_request_ban",
+    "catalog_media",
 )
 
 USER_AGENT_MAX_LENGTH = 512

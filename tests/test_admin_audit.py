@@ -45,6 +45,7 @@ from app.models.admin_action import (
 from app.models.app_version import AppPlatform, AppVersion
 from app.models.booking import Booking, BookingStatus, PaymentStatus, SettlementStatus
 from app.models.booking_dispute import BookingDispute
+from app.models.catalog_media import CatalogMedia
 from app.models.category import Category
 from app.models.commission_change import CommissionChange
 from app.models.coupon import Coupon
@@ -65,6 +66,7 @@ from app.services.admin_audit import (
     snapshot,
 )
 from app.services.commission_changes import NOTICE_DAYS, today_ist
+from app.utils import storage
 from tests.conftest import TEST_DATABASE_URL
 from tests.factories.user_factory import UserFactory
 from tests.test_accept_contract import _booking, _eligible_provider, _service
@@ -75,6 +77,7 @@ from tests.test_admin_pricing import category as _pricing_category
 from tests.test_admin_pricing import seed_config
 from tests.test_admin_service_requests import _request as _seed_service_request
 from tests.test_admin_service_requests import _sp as _request_sp
+from tests.test_catalog_media import BUCKET, FakeS3
 from tests.test_two_level_dispatch import _team_pro, _team_sp
 
 V1 = "/api/v1"
@@ -111,6 +114,7 @@ RECORD_MODELS = {
     "commission_change": CommissionChange,
     "service_request": ServiceRequest,
     "sp_request_ban": SpRequestBan,
+    "catalog_media": CatalogMedia,
 }
 
 
@@ -1025,6 +1029,95 @@ async def _service_request_recommend(db) -> Case:
     )
 
 
+# SVC-542: the fake bucket the media cases put files in; set by ``fake_s3``.
+_S3: list[FakeS3] = []
+
+
+async def _media_owner(db) -> Service:
+    return await _catalog_service(db)
+
+
+async def _media_row(db, service: Service, *, sort_order: int = 0) -> CatalogMedia:
+    key = f"catalog-media/service/{service.id}/{uuid.uuid4().hex}.jpg"
+    row = CatalogMedia(
+        service_id=service.id, kind="image", url=key, s3_key=key, sort_order=sort_order
+    )
+    db.add(row)
+    await db.flush()
+    return row
+
+
+async def _media_upload_url(db) -> Case:
+    service = await _media_owner(db)
+    return Case(
+        url=f"{A}/catalog/media/upload-url",
+        body={
+            "owner": "service",
+            "owner_id": str(service.id),
+            "kind": "image",
+            "content_type": "image/jpeg",
+            "size_bytes": 1000,
+        },
+        action="media.upload_url",
+        target_type="service",
+        target_id=service.id,
+        details={"kind": "image", "content_type": "image/jpeg", "size_bytes": 1000},
+    )
+
+
+async def _media_create(db) -> Case:
+    service = await _media_owner(db)
+    key = _S3[0].put(f"catalog-media/service/{service.id}/{uuid.uuid4().hex}.jpg")
+    return Case(
+        url=f"{A}/catalog/media",
+        body={"owner": "service", "owner_id": str(service.id), "kind": "image", "s3_key": key},
+        status=201,
+        action="media.create",
+        target_type="catalog_media",
+        after={"service_id": str(service.id), "kind": "image", "s3_key": key, "sort_order": 0},
+    )
+
+
+async def _media_update(db) -> Case:
+    row = await _media_row(db, await _media_owner(db))
+    return Case(
+        url=f"{A}/catalog/media/{row.id}",
+        body={"is_active": False},
+        action="media.update",
+        target_type="catalog_media",
+        target_id=row.id,
+        before={"is_active": True},
+        after={"is_active": False},
+    )
+
+
+async def _media_reorder(db) -> Case:
+    service = await _media_owner(db)
+    a = await _media_row(db, service, sort_order=0)
+    b = await _media_row(db, service, sort_order=1)
+    return Case(
+        url=f"{A}/catalog/media/order",
+        body={"owner": "service", "owner_id": str(service.id), "ids": [str(b.id), str(a.id)]},
+        action="media.reorder",
+        target_type="service",
+        target_id=service.id,
+        before={"order": [str(a.id), str(b.id)]},
+        after={"order": [str(b.id), str(a.id)]},
+    )
+
+
+async def _media_delete(db) -> Case:
+    row = await _media_row(db, await _media_owner(db))
+    return Case(
+        url=f"{A}/catalog/media/{row.id}",
+        status=204,
+        action="media.delete",
+        target_type="catalog_media",
+        target_id=row.id,
+        before={"s3_key": row.s3_key, "is_active": True},
+    )
+
+
 AUDITED_WRITE_ROUTES = {
     ("PATCH", "/admin/users/{user_id}/deactivate"): _deactivate,
     ("POST", "/admin/pros/{professional_id}/force-remove"): _force_remove,
@@ -1091,6 +1184,11 @@ AUDITED_WRITE_ROUTES = {
     ): _service_request_recommend,
     ("POST", "/admin/service-requests/{request_id}/approve"): _service_request_approve,
     ("POST", "/admin/service-requests/sps/{sp_user_id}/clear-ban"): _sp_request_ban_clear,
+    ("POST", "/admin/catalog/media/upload-url"): _media_upload_url,
+    ("POST", "/admin/catalog/media"): _media_create,
+    ("PATCH", "/admin/catalog/media/{media_id}"): _media_update,
+    ("PUT", "/admin/catalog/media/order"): _media_reorder,
+    ("DELETE", "/admin/catalog/media/{media_id}"): _media_delete,
 }
 
 
@@ -1106,7 +1204,7 @@ def test_every_admin_write_route_has_an_audit_case():
             if is_admin or path.startswith("/services"):
                 found.add((method, path))
     assert found == set(AUDITED_WRITE_ROUTES)
-    assert len(found) == 46
+    assert len(found) == 51
 
 
 @pytest.fixture
@@ -1149,9 +1247,20 @@ def no_broker():
         yield payout
 
 
+@pytest.fixture
+def fake_s3(monkeypatch):
+    """SVC-542: the media routes reach S3; the cases put their files here."""
+    fake = FakeS3()
+    monkeypatch.setattr(storage, "_get_client", lambda: fake.client)
+    monkeypatch.setattr(storage.settings, "S3_BUCKET_NAME", BUCKET)
+    _S3[:] = [fake]
+    yield fake
+    _S3.clear()
+
+
 @pytest.mark.parametrize("route", sorted(AUDITED_WRITE_ROUTES))
 async def test_write_route_writes_exactly_one_correct_row(
-    client, db_session, no_broker, payable_plan, route
+    client, db_session, no_broker, payable_plan, fake_s3, route
 ):
     admin = await _admin(db_session)
     case = await AUDITED_WRITE_ROUTES[route](db_session)

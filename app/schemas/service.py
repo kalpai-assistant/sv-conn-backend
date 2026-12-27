@@ -3,6 +3,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, Field
 
+from app.schemas.catalog_media import CatalogMediaPublic
+
 
 class CreateServiceRequest(BaseModel):
     category_id: UUID
@@ -80,8 +82,14 @@ class ServiceResponse(BaseModel):
     # SVC-293: banner media, both nullable. Frontend falls through a chain
     # (sub-cat banner → L1 banner → colour block) when they're null, so a
     # service without curated media renders intentionally.
+    # SVC-542: deprecated by ``media``; still returned for older app versions.
     banner_image_url: str | None = None
     banner_video_url: str | None = None
+    # SVC-542: active photos and videos in sort_order. GET /services carries
+    # only the cover (the first active image, or nothing); GET /services/{id}
+    # carries all of them. Empty on the admin write responses, which don't
+    # load it.
+    media: list[CatalogMediaPublic] = []
     # SVC-388: filled on GET /services only. It is always None on
     # GET /services/{id} and the admin routes, so a None there does not mean
     # "no eligible review". On the list, None means fewer than
@@ -188,5 +196,7 @@ class CategoryResponse(BaseModel):
     # backward-compatible (returns everything) meant an old frontend
     # continued to render fine during the deploy window.
     parent_id: UUID | None
+    # SVC-542: the cover (the first active image), or empty.
+    media: list[CatalogMediaPublic] = []
 
     model_config = {"from_attributes": True}

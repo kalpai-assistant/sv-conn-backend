@@ -56,6 +56,7 @@ from app.schemas.admin_catalog import (
     AdminServiceUpdate,
     AdminServiceVariantRow,
 )
+from app.schemas.catalog_media import AdminCatalogMediaRow
 from app.seed_data.catalog_icons import CATALOG_ICON_KEYS
 from app.services.account_service import _LIVE_STATUSES
 from app.services.admin_audit import AuditActor, audit_admin_action, snapshot
@@ -289,6 +290,17 @@ def _service_row(row, variants: dict, bookings: dict) -> AdminCatalogServiceRow:
 # -- the service ----------------------------------------------------------------
 
 
+async def _admin_media(db: AsyncSession, owner: str, owner_id: uuid.UUID) -> list:
+    """SVC-542: every media item of one owner, active or not, for the editor.
+
+    Imported here, not at the top: catalog_media_service imports this module's
+    errors.
+    """
+    from app.services.catalog_media_service import admin_media
+
+    return [AdminCatalogMediaRow.model_validate(r) for r in await admin_media(db, owner, owner_id)]
+
+
 class AdminCatalogService:
     def __init__(self, db: AsyncSession):
         self.db = db
@@ -348,6 +360,7 @@ class AdminCatalogService:
             )
         ).one()
         services, active_services = await self._service_counts(category_id)
+        media = await _admin_media(self.db, "category", category_id)
         return AdminCategoryDetail(
             id=category.id,
             name=category.name,
@@ -362,6 +375,7 @@ class AdminCatalogService:
             active_subcategory_count=active_kids,
             service_count=services,
             active_service_count=active_services,
+            media=media,
         )
 
     async def service_detail(self, service_id: uuid.UUID) -> AdminServiceDetail:
@@ -377,6 +391,7 @@ class AdminCatalogService:
         ).all()
         active_bookings = await self._active_bookings(service_id)
         pending = await scheduled_changes(self.db, [v.id for v in variant_rows])
+        media = await _admin_media(self.db, "service", service_id)
         return AdminServiceDetail(
             id=service.id,
             category_id=service.category_id,
@@ -410,6 +425,7 @@ class AdminCatalogService:
                 for v in variant_rows
             ],
             priced_per_variant=len(variant_rows) >= 2,
+            media=media,
         )
 
     # -- category writes --------------------------------------------------------
