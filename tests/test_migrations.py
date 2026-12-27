@@ -3307,3 +3307,93 @@ def test_svc_542_copies_the_old_media_columns_and_downgrade_drops_the_table(
     assert not _query(scratch_db, "SELECT 1 FROM pg_class WHERE relname = 'catalog_media'")
     assert _shape(scratch_db, "services") == services_before
     assert set(_column_comments(scratch_db).values()) == {None}
+
+
+# --- SVC-554: the shared cancel / reschedule FAQ -------------------------------
+
+SVC_554 = "c41d7e9b5a20"
+BEFORE_SVC_554 = SVC_542
+SVC_554_QUESTION = "Can I cancel or reschedule?"
+SVC_554_OLD = (
+    "Yes, free of charge up to 2 hours before the scheduled time. Cancelling or "
+    "rescheduling within 2 hours of the visit may attract a fee."
+)
+
+
+def _seed_before_svc_554(url: URL) -> dict[str, uuid.UUID]:
+    """One service per case the FAQ update must tell apart."""
+    old = {"question": SVC_554_QUESTION, "answer": SVC_554_OLD}
+    first = {"question": "Do you bring tools?", "answer": "Yes."}
+    last = {"question": "How do I pay?", "answer": "Online or in cash."}
+    rows = {
+        "old": [first, old, last],
+        # Edited in the database: one character is enough.
+        "edited": [first, {**old, "answer": SVC_554_OLD + " Call us."}, last],
+        # The old answer under another question is not the shared FAQ.
+        "other_question": [{**old, "question": "Can I cancel?"}],
+        "without": [first, last],
+        "empty": [],
+        "null": None,
+    }
+    ids = {name: uuid.uuid4() for name in rows}
+    category_id = uuid.uuid4()
+    engine = create_engine(url)
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO categories (id, name, slug, is_active, sort_order) "
+                    "VALUES (:id, 'SVC-554 cat', 'svc-554-cat', true, 1)"
+                ),
+                {"id": category_id},
+            )
+            for name, faqs in rows.items():
+                conn.execute(
+                    text(
+                        "INSERT INTO services (id, category_id, name, base_price, "
+                        "duration_minutes, is_active, faqs) VALUES (:id, :cat, :name, 499, "
+                        "60, true, CAST(:faqs AS jsonb))"
+                    ),
+                    {
+                        "id": ids[name],
+                        "cat": category_id,
+                        "name": f"SVC-554 {name}",
+                        "faqs": None if faqs is None else json.dumps(faqs),
+                    },
+                )
+    finally:
+        engine.dispose()
+    return ids
+
+
+def test_svc_554_rewrites_only_the_exact_old_cancel_faq_and_round_trips(scratch_db):
+    """FAILURE CAUGHT: the update overwriting an answer someone edited in the
+    database, touching or reordering the other FAQs, writing to a service with
+    no FAQs, or a downgrade that doesn't give the old text back."""
+    _alembic(scratch_db, "upgrade", BEFORE_SVC_554)
+    ids = _seed_before_svc_554(scratch_db)
+
+    def rows() -> dict:
+        found = _query(scratch_db, "SELECT to_jsonb(s) AS row FROM services s")
+        return {uuid.UUID(r["row"]["id"]): r["row"] for r in found}
+
+    before = rows()
+    shape = _shape(scratch_db, "services")
+
+    _alembic(scratch_db, "upgrade", SVC_554)
+    after = rows()
+    was, now = before[ids["old"]]["faqs"], after[ids["old"]]["faqs"]
+    assert [f["question"] for f in now] == [f["question"] for f in was]
+    assert (now[0], now[2]) == (was[0], was[2])
+    # The customer-facing rule, as the seed gives it to a fresh database.
+    assert now[1] == COMMON_FAQS[0]
+    # Nothing else moved: the other columns of that row, and every other row.
+    assert {**after[ids["old"]], "faqs": was} == before[ids["old"]]
+    for name in ("edited", "other_question", "without", "empty", "null"):
+        assert after[ids[name]] == before[ids[name]], name
+    assert _shape(scratch_db, "services") == shape, "data only, no DDL"
+
+    _alembic(scratch_db, "downgrade", BEFORE_SVC_554)
+    assert rows() == before
+    _alembic(scratch_db, "upgrade", SVC_554)
+    assert rows() == after

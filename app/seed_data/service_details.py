@@ -31,13 +31,16 @@ from typing import Any
 from sqlalchemy import text
 
 # Shared by every service, appended after its own FAQs when the params are
-# built (service_details_params), so it is written once.
+# built (service_details_params), so it is written once. The ₹49 is
+# settings.CANCELLATION_FEE_PAISE; a test keeps the two in step.
 COMMON_FAQS: list[dict[str, str]] = [
     {
         "question": "Can I cancel or reschedule?",
         "answer": (
-            "Yes, free of charge up to 2 hours before the scheduled time. Cancelling or "
-            "rescheduling within 2 hours of the visit may attract a fee."
+            "Cancelling is free until a professional accepts your booking. After that, a ₹49 "
+            "fee applies if you paid online. Cash bookings have no cancellation fee. You can "
+            "reschedule free of charge up to 2 hours before the scheduled time; rescheduling "
+            "later than that may attract a fee."
         ),
     },
     {

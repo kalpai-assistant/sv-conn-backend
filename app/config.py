@@ -183,7 +183,6 @@ class Settings(BaseSettings):
     # SVC-344: a PAID booking nobody took in its offer window gets one more
     # broadcast and this much longer before it is auto-cancelled and refunded.
     BOOKING_LAST_CHANCE_SECONDS: int = 90
-    CANCELLATION_FEE: float = 50.0
 
     # SVC-507: the onboarding earnings range. Earnings before this instant were
     # made at fixed platform prices, not SP-set ones, so they never count. The
@@ -201,9 +200,9 @@ class Settings(BaseSettings):
     # a provider has accepted — the fee goes to the provider as compensation
     # for the time they blocked out. Pre-acceptance cancels refund 100%.
     # Kept as an env-tunable int paise so the number can be adjusted without
-    # a code change; the existing CANCELLATION_FEE above is unused runtime
-    # state left from an earlier proposal and stays for now (SVC-178 does not
-    # remove it — separate cleanup ticket).
+    # a code change. The app and the website state ₹49 in their own copy
+    # (frontend `CANCELLATION_FEE_RUPEES`, refund policy, FAQs), as does
+    # COMMON_FAQS here: change them together.
     CANCELLATION_FEE_PAISE: int = 4900
 
     # SVC-177 (§4 T+1 gate) — dev-mode escape hatch. When True, the

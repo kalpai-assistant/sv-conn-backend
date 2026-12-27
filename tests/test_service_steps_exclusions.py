@@ -16,6 +16,7 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import select, text
 
+from app.config import Settings
 from app.models.category import Category
 from app.models.service import Service
 from app.schemas.service import ServiceDetailResponse, ServiceStep
@@ -207,6 +208,20 @@ def test_common_faqs_are_appended_once_after_each_services_own():
     common_questions = {faq["question"] for faq in COMMON_FAQS}
     for details in SERVICE_DETAILS.values():
         assert not common_questions & {faq["question"] for faq in details["faqs"]}
+
+
+def test_the_shared_cancel_faq_states_the_real_fee():
+    """FAILURE CAUGHT: the cancel answer drifting from what is charged
+    (SVC-178): an amount other than CANCELLATION_FEE_PAISE, the old "free up
+    to 2 hours before" rule, or a fee promised to cash customers (SVC-554)."""
+    answer = COMMON_FAQS[0]["answer"]
+    cancelling, rescheduling = answer.split("You can reschedule")
+    fee = Settings.model_fields["CANCELLATION_FEE_PAISE"].default // 100
+    assert f"\u20b9{fee} fee applies if you paid online" in cancelling
+    assert "until a professional accepts" in cancelling
+    assert "Cash bookings have no cancellation fee" in cancelling
+    assert "2 hours" not in cancelling
+    assert "2 hours" in rescheduling
 
 
 def test_svc_340_params_keep_the_step_titles_as_strings():
