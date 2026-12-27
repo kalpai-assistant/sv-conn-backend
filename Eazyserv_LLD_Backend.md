@@ -165,7 +165,6 @@ class Settings(BaseSettings):
 
     # Booking
     BOOKING_REQUEST_TIMEOUT_SECONDS: int = 120  # 2 minutes
-    CANCELLATION_FEE: float = 50.0
 
     class Config:
         env_file = ".env"
