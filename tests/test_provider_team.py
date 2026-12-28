@@ -18,7 +18,7 @@ from sqlalchemy import select
 
 from app.models.professional import Professional
 from app.models.provider_profile import KYCStatus
-from app.models.provider_team_invite import ProviderTeamInvite
+from app.models.provider_team_invite import InviteStatus, ProviderTeamInvite
 from app.services.provider_service import ProviderService
 from app.utils import sms_client
 from tests.factories.user_factory import UserFactory
@@ -420,14 +420,61 @@ async def test_an_active_pro_elsewhere_cannot_accept(client, db_session, auth_he
     assert {p.service_provider_id for p in await _pros_of(db_session, invitee.id)} == {sp_a.id}
 
 
+PROVIDER_REFUSED = {
+    "error": True,
+    "message": "Service provider accounts can't join a team. "
+    "Sign in with a customer account to accept this invite.",
+    "status_code": 403,
+    "code": "PROVIDER_CANNOT_JOIN_TEAM",
+}
+
+
 @pytest.mark.asyncio
-async def test_an_sp_cannot_join_another_team(client, db_session, auth_headers):
-    """Their own Pro-for-self is an active row under another SP."""
-    owner, other_sp = await _sp(db_session), await _sp(db_session)
-    invite = (await _invite(client, auth_headers, owner, other_sp.phone)).json()
-    resp = await _accept(client, auth_headers, other_sp, invite["token"])
-    assert resp.status_code == 400
-    assert resp.json()["code"] == "ALREADY_PRO_ELSEWHERE"
+@pytest.mark.parametrize("has_self_pro", [True, False])
+async def test_an_sp_cannot_join_another_team(client, db_session, auth_headers, has_self_pro):
+    """SVC-556. FAILURE CAUGHT: with a Pro-for-self, the wrong reason ("already on
+    another team", which is their own row); without one (before their first
+    ``GET /providers/me``), joining a team whose app a provider can't open."""
+    owner = await _sp(db_session)
+    if has_self_pro:
+        provider = await _sp(db_session)
+    else:
+        provider = await UserFactory.create(db_session, role="provider")
+    provider_id = provider.id
+    before = [(p.id, p.is_active) for p in await _pros_of(db_session, provider_id)]
+    assert len(before) == int(has_self_pro)
+    invite = (await _invite(client, auth_headers, owner, provider.phone)).json()
+
+    resp = await _accept(client, auth_headers, provider, invite["token"])
+
+    assert resp.status_code == 403
+    assert resp.json() == PROVIDER_REFUSED
+    # Read back from the database, not the session's own copies.
+    db_session.expire_all()
+    assert [(p.id, p.is_active) for p in await _pros_of(db_session, provider_id)] == before
+    row = await db_session.get(ProviderTeamInvite, uuid.UUID(invite["id"]))
+    assert row.status == InviteStatus.PENDING.value
+    assert row.accepted_by_user_id is None
+
+
+@pytest.mark.asyncio
+async def test_a_provider_learns_nothing_about_a_code_and_is_still_rate_limited(
+    client, db_session, auth_headers
+):
+    """SVC-556. FAILURE CAUGHT: the role check moved below the code lookup, so a
+    wrong code answers differently from a real one; or the refusal placed ahead
+    of the rate limit, so a provider's calls stop counting."""
+    owner, provider = await _sp(db_session), await _sp(db_session)
+    with patch(RANDBELOW, return_value=999999):
+        invite = (await _invite(client, auth_headers, owner, provider.phone)).json()
+
+    for code in [invite["token"], *(f"{i:06d}" for i in range(8))]:
+        resp = await _accept(client, auth_headers, provider, code)
+        assert (resp.status_code, resp.json()) == (403, PROVIDER_REFUSED)
+    # A malformed code is refused by its shape, as for anyone, and counts too.
+    assert (await _accept(client, auth_headers, provider, "abc")).status_code == 422
+    resp = await _accept(client, auth_headers, provider, invite["token"])
+    assert resp.status_code == 429
 
 
 @pytest.mark.asyncio
