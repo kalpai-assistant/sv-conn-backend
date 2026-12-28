@@ -730,21 +730,29 @@ async def update_self_pro(
     # Per user, so per phone. This is what makes a 6-digit code safe: 10 guesses
     # an hour against a code that only works from the invited phone.
     dependencies=[Depends(rate_limit("team_invite_accept", max_requests=10))],
+    responses={
+        403: {
+            "description": "PROVIDER_CANNOT_JOIN_TEAM: a service provider account can't join a team"
+        }
+    },
 )
 async def accept_team_invite(
     request: AcceptInviteRequest,
-    # Not provider-only: the app signs everyone up as a consumer, so most
-    # invitees are consumers. The code only works from the invited phone.
+    # Customers only, but "provider" stays here on purpose (SVC-556): the service
+    # refuses them with a code the app can read, where require_role's own 403
+    # has none. The code only works from the invited phone.
     current_user: User = Depends(require_role("consumer", "provider")),
     db: AsyncSession = Depends(get_db),
 ):
     """Join the inviting SP's team with the 6-digit code from the SMS. Returns
     my new (or reactivated) Pro row.
 
+    Customer accounts only: a service provider gets 403
+    ``PROVIDER_CANNOT_JOIN_TEAM``, whatever the code.
+
     The code is matched together with my phone. 404 if it isn't one of my
     invites (including someone else's valid code); 410 if it was mine but is
     used, revoked or expired; 400 ``ALREADY_PRO_ELSEWHERE`` while I'm an active
-    Pro under another SP (an SP's own Pro-for-self counts); 409 already on this
-    team. 10 attempts an hour.
+    Pro under another SP; 409 already on this team. 10 attempts an hour.
     """
     return await TeamService(db).accept_invite(current_user, request.token)

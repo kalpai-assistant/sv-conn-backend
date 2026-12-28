@@ -829,7 +829,7 @@
   <div class="history mt-4">
     <strong>Conflicts with what shipped</strong> (to settle before any of 6G–6K is built):
     <ul class="list-disc ml-5 mt-2 space-y-1">
-      <li>Shipped <code>/invite</code> is customer-only. A provider account can't join a team: its own Pro-for-self counts, so accept-invite answers 400 <code>ALREADY_PRO_ELSEWHERE</code>.</li>
+      <li>Shipped <code>/invite</code> is customer-only. A provider account can't join a team: accept-invite answers 403 <code>PROVIDER_CANNOT_JOIN_TEAM</code>.</li>
       <li>A Pro <em>lands</em> on <code>/pro</code> once per sign-in (2A), rather than seeing a banner on customer home.</li>
       <li>The shipped route is <code>/pro</code>, not <code>/pros</code> (the backend API is <code>/pros/me/*</code>).</li>
       <li>The Pro KYC screen (<code>/pro/kyc</code>) exists because a team Pro can't be assigned until their own KYC is verified (<code>/assign</code> answers 409 <code>PRO_KYC_INCOMPLETE</code>, backend #196, 4ee8c10); a proposal without it leaves team Pros unassignable.</li>

@@ -27,7 +27,7 @@ from app.models.provider_team_invite import (
     InviteStatus,
     ProviderTeamInvite,
 )
-from app.models.user import User
+from app.models.user import User, UserRole
 from app.schemas.team import ProfessionalResponse
 from app.services.booking_service import BookingService
 from app.services.provider_matching import assignable_team_pro_exists
@@ -66,6 +66,7 @@ INVITE_NOT_PENDING = "INVITE_NOT_PENDING"
 INVITE_NO_LONGER_VALID = "INVITE_NO_LONGER_VALID"
 INVITE_CODE_UNAVAILABLE = "INVITE_CODE_UNAVAILABLE"
 ALREADY_PRO_ELSEWHERE = "ALREADY_PRO_ELSEWHERE"
+PROVIDER_CANNOT_JOIN_TEAM = "PROVIDER_CANNOT_JOIN_TEAM"
 PRO_NOT_FOUND = "PRO_NOT_FOUND"
 CANNOT_REMOVE_SELF = "CANNOT_REMOVE_SELF"
 PRO_HAS_ACTIVE_JOB = "PRO_HAS_ACTIVE_JOB"
@@ -549,7 +550,19 @@ class TeamService:
         another SP is refused. A Pro removed from SP A is free to join SP B.
         Rejoining an SP that removed you reactivates the old row, since
         ``UNIQUE (user_id, service_provider_id)`` allows only one.
+
+        Customer accounts only (SVC-556): the Pro app is for role ``consumer``,
+        so a provider could join but never use the team. Refused before the
+        lookup, so the answer says nothing about the code.
         """
+        if user.role == UserRole.PROVIDER:
+            raise AppException(
+                "Service provider accounts can't join a team. "
+                "Sign in with a customer account to accept this invite.",
+                status_code=status.HTTP_403_FORBIDDEN,
+                code=PROVIDER_CANNOT_JOIN_TEAM,
+            )
+
         invite = await self.db.scalar(
             select(ProviderTeamInvite)
             .where(
